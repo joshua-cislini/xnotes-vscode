@@ -1,0 +1,159 @@
+/*
+ * Derived from xnotes-obsidian/styles.css (https://github.com/NeDDy3z/xnotes-obsidian),
+ * authored by Erik Vaněk under the Apache License, Version 2.0.
+ * Modifications for VS Code: mapped colors to VS Code Webview theme variables
+ * and added full-height flex layout and toolbar control styles.
+ */
+
+html,
+body,
+#root {
+	margin: 0;
+	padding: 0;
+	width: 100%;
+	height: 100%;
+	overflow: hidden;
+	background: var(--vscode-editor-background, #1e1e1e);
+	color: var(--vscode-foreground, #cccccc);
+	font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif);
+	font-size: var(--vscode-font-size, 13px);
+}
+
+.xnote-view {
+	display: flex;
+	flex-direction: column;
+	width: 100%;
+	height: 100%;
+}
+
+.xnote-toolbar {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 10px;
+	border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.3));
+	background: var(--vscode-editorWidget-background, #252526);
+	flex-shrink: 0;
+	z-index: 2;
+	user-select: none;
+}
+
+.xnote-toolbar-spacer {
+	flex: 1 1 auto;
+}
+
+.xnote-btn {
+	cursor: pointer;
+	border: 1px solid var(--vscode-button-border, transparent);
+	border-radius: 3px;
+	padding: 3px 9px;
+	min-height: 24px;
+	font: inherit;
+	font-size: 12px;
+	line-height: 1.2;
+	background: var(--vscode-button-secondaryBackground, #3a3d41);
+	color: var(--vscode-button-secondaryForeground, #ffffff);
+}
+
+.xnote-btn:hover {
+	background: var(--vscode-button-secondaryHoverBackground, #45494e);
+}
+
+.xnote-btn:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder, #007fd4);
+	outline-offset: 1px;
+}
+
+.xnote-zoom-btn {
+	min-width: 4.2em;
+	text-align: center;
+	font-variant-numeric: tabular-nums;
+	background: transparent;
+	border-color: transparent;
+	color: var(--vscode-descriptionForeground, #999999);
+}
+
+.xnote-zoom-btn:hover {
+	background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+	color: var(--vscode-foreground, #cccccc);
+}
+
+.xnote-page-count {
+	color: var(--vscode-descriptionForeground, #999999);
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	padding: 0 4px;
+}
+
+.xnote-pages {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow: auto;
+	padding: 16px;
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 16px;
+	/* Let one finger pan but reserve two-finger pinch for our zoom handler. */
+	touch-action: pan-x pan-y;
+}
+
+/* Auto margins centre a page that fits but, unlike align-items: center, never push a wider one past the scroll start. */
+.xnote-page {
+	margin: 0 auto;
+	position: relative;
+	flex-shrink: 0;
+}
+
+/* Formulas sit over the page canvas in page px, scaled with the zoom. */
+.xnote-math-layer {
+	position: absolute;
+	top: 0;
+	left: 0;
+	transform-origin: 0 0;
+	pointer-events: none;
+}
+
+/* The strut marks the text baseline the formula is placed against. */
+.xnote-math {
+	position: absolute;
+	white-space: nowrap;
+	font-family: serif;
+	line-height: normal;
+}
+
+.xnote-math-strut {
+	display: inline-block;
+	width: 0;
+	height: 0;
+}
+
+.xnote-math-measure {
+	position: absolute;
+	top: 0;
+	left: -10000px;
+	visibility: hidden;
+	pointer-events: none;
+}
+
+.xnote-page canvas {
+	display: block;
+	box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
+	border-radius: 2px;
+}
+
+.xnote-status {
+	margin: auto;
+	color: var(--vscode-descriptionForeground, #999999);
+	padding: 24px;
+	text-align: center;
+}
+
+.xnote-error {
+	margin: auto;
+	color: var(--vscode-errorForeground, #f48771);
+	padding: 24px;
+	text-align: center;
+	max-width: 560px;
+	word-break: break-word;
+}

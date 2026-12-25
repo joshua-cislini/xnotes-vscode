@@ -1,0 +1,65 @@
+xnotes-vscode - xnotes Viewer for Visual Studio Code
+
+This project is a derivative work ported from:
+  xnotes-obsidian (version 0.1.10, commit 0223c3293909d531dbc05956424c6bd7f758d48c)
+  https://github.com/NeDDy3z/xnotes-obsidian
+  Author: Erik Vaněk
+  License: Apache License, Version 2.0 (see LICENSE)
+
+Modifications made in this Visual Studio Code port include:
+  - Ported from Obsidian's plugin API to VS Code's CustomReadonlyEditorProvider
+    and Webview API with strict nonce-based Content Security Policy.
+  - Replaced Obsidian's built-in MathJax integration with bundled KaTeX and
+    font-ready bounding-box measurement.
+  - Replaced Obsidian's built-in PDF.js loader with bundled pdfjs-dist and a
+    Blob-URL Web Worker; switched PDF rasterization to HTMLCanvasElement.
+  - Adapted viewer styles to VS Code Webview theme variables and full-height
+    flex layout.
+  - Added debounced file-system watcher auto-reload, ResizeObserver auto-fit,
+    and keyboard zoom shortcuts.
+
+Unmodified files imported from xnotes-obsidian/src/:
+  - src/core/types.ts
+  - src/core/parser.ts
+  - src/core/flow.ts
+  - src/core/flowLayout.ts
+  - src/core/strokeEngine.ts
+  - src/core/text.ts
+
+Modified / adapted files derived from xnotes-obsidian:
+  - src/core/renderer.ts   (from xnotes-obsidian/src/renderer.ts)
+  - src/core/math.ts       (from xnotes-obsidian/src/math.ts)
+  - src/webview/viewer.ts  (from xnotes-obsidian/src/view.ts)
+  - src/webview/styles.css (from xnotes-obsidian/styles.css)
+
+Extension Icon:
+  - icon.png is from xnotes-android (https://github.com/shardulvs/xnotes-android),
+    created by Shardul Vikram Singh, used with permission for this unofficial
+    community extension under the MIT License:
+
+    MIT License
+
+    Copyright (c) 2026 Shardul Vikram Singh
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Third-party bundled components:
+  - fflate (https://github.com/101arrowz/fflate): MIT License
+  - KaTeX (https://katex.org/): MIT License
+  - PDF.js / pdfjs-dist (https://mozilla.github.io/pdf.js/): Apache License 2.0

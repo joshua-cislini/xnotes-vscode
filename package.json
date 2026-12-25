@@ -1,0 +1,87 @@
+{
+  "name": "xnotes-vscode",
+  "displayName": "xnotes Viewer",
+  "description": "Unofficial community read-only viewer for .xnote and .xnotes handwritten notes from the xnotes Android app (with n-notes flow text, LaTeX math, and PDF backgrounds).",
+  "version": "0.1.10",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#0d0c14",
+    "theme": "dark"
+  },
+  "author": "Joshua Cislini",
+  "publisher": "joshua-cislini",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "xnotes",
+    "xnote",
+    "handwriting",
+    "notes",
+    "viewer"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/joshua-cislini/xnotes-vscode.git"
+  },
+  "homepage": "https://github.com/joshua-cislini/xnotes-vscode#readme",
+  "bugs": {
+    "url": "https://github.com/joshua-cislini/xnotes-vscode/issues"
+  },
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "xnotes.viewer",
+        "displayName": "xnotes Viewer",
+        "selector": [
+          {
+            "filenamePattern": "*.xnote"
+          },
+          {
+            "filenamePattern": "*.xnotes"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "configuration": {
+      "title": "xnotes Viewer",
+      "properties": {
+        "xnotes.renderScale": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 3,
+          "description": "Extra resolution multiplier on top of your display scaling. Higher is crisper but uses more memory."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "npm run typecheck && node esbuild.mjs --production",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.webview.json",
+    "test": "node test/smoke.test.mjs",
+    "package": "npm run build && npx @vscode/vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "katex": "^0.16.21",
+    "pdfjs-dist": "^4.10.38"
+  },
+  "devDependencies": {
+    "@types/katex": "^0.16.7",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}

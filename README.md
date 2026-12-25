@@ -1,0 +1,95 @@
+# xnotes Viewer for Visual Studio Code
+
+Read-only custom editor for `.xnote` and `.xnotes` handwritten notes from the [xnotes Android app](https://github.com/shardulvs/xnotes-android) (including n-notes additions).
+
+## Origin & Attribution
+
+This codebase is a Visual Studio Code port derived from **[xnotes-obsidian](https://github.com/NeDDy3z/xnotes-obsidian)** (`v0.1.10`, commit [`0223c32`](https://github.com/NeDDy3z/xnotes-obsidian/commit/0223c3293909d531dbc05956424c6bd7f758d48c)), authored by **Erik Vaněk** and licensed under the Apache License, Version 2.0.
+
+This is an **unofficial community extension** and is not affiliated with or endorsed by `shardulvs` (the creator of `xnotes-android`).
+
+The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, and text/page rendering engine originate from `xnotes-obsidian`. This port wraps them in VS Code's `CustomReadonlyEditorProvider` and Webview APIs, swaps Obsidian's built-in MathJax and PDF.js loaders for bundled KaTeX and `pdfjs-dist`, adapts styling to VS Code theme variables, and adds automatic file-watcher reload and keyboard zoom shortcuts. See [NOTICE](NOTICE) for full attribution details and a list of modified vs. unmodified files.
+
+## Features
+
+- Pressure-, speed-, direction-, and taper-shaped strokes (`pen`, `dashed`, `calligraphy`, `speed`, `taper`, `highlighter`, neon) and Insert-space cuts
+- Shapes (lines, arrows, rectangles, ellipses, triangles, polygons, polylines, curves, functions, splines, coordinate axes, number lines)
+- Embedded images (with rotation, flip, orientation, and cropped parts) and filled vector regions
+- Tables and text boxes (including `xnotes-doc:` paperclip links)
+- n-notes flowing rich text (`flow.xml`): headings, lists, checkboxes, code blocks, tables, links, and inline/display LaTeX
+- LaTeX formula typesetting powered by bundled [KaTeX](https://katex.org/)
+- PDF background pages powered by bundled [PDF.js](https://mozilla.github.io/pdf.js/)
+- Automatic reload when the `.xnote` file changes on disk (e.g. via Syncthing)
+
+## Controls
+
+| Action | Shortcut / Gesture |
+| --- | --- |
+| Zoom in | `+` button, `Ctrl`/`Cmd` + `=` / `+`, or `Ctrl` + scroll / pinch |
+| Zoom out | `-` button, `Ctrl`/`Cmd` + `-`, or `Ctrl` + scroll / pinch |
+| Fit page width | `Fit` button or `Ctrl`/`Cmd` + `0` |
+| Reset zoom to 100% | Click the zoom percentage label |
+| Reload note | `Reload` button (also automatic on file change) |
+
+## Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `xnotes.renderScale` | `1` | Extra resolution multiplier (`1`–`3`) on top of display scaling. Higher is crisper but uses more memory. |
+
+## Installation
+
+### From the Visual Studio Code Marketplace
+
+1. Open the **Extensions** view in VS Code (`Ctrl+Shift+X`).
+2. Search for **`xnotes Viewer`** (or `joshua-cislini.xnotes-vscode`).
+3. Click **Install**.
+
+You can also open Quick Open (`Ctrl+P`) and run:
+
+```text
+ext install joshua-cislini.xnotes-vscode
+```
+
+Or install from the command line:
+
+```bash
+code --install-extension joshua-cislini.xnotes-vscode
+```
+
+### From a `.vsix` package
+
+```bash
+code --install-extension xnotes-vscode-0.1.10.vsix
+```
+
+Or in VS Code: open the **Extensions** view → click `...` → **Install from VSIX...**.
+
+### Building from source
+
+```bash
+npm install
+npm run build
+npm test
+npm run package
+```
+
+## Development
+
+To debug in VS Code, open this folder and press `F5` (runs **`Run xnotes Extension`** from `.vscode/launch.json`).
+
+Available scripts:
+
+- `npm run typecheck`: typecheck extension host and webview TypeScript configs
+- `npm run build`: typecheck and produce minified production bundles in `dist/`
+- `npm run watch`: watch and rebuild extension and webview with inline sourcemaps
+- `npm test`: run the smoke test suite (`test/smoke.test.mjs`)
+- `npm run package`: build and package a `.vsix` with `@vscode/vsce`
+
+## License & Third-Party Notices
+
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Original Obsidian plugin: [NeDDy3z/xnotes-obsidian](https://github.com/NeDDy3z/xnotes-obsidian) (Apache-2.0, Erik Vaněk).  
+Extension icon (`icon.png`): from [shardulvs/xnotes-android](https://github.com/shardulvs/xnotes-android) (MIT License, used with permission; see [NOTICE](NOTICE)).  
+Bundles [fflate](https://github.com/101arrowz/fflate) (MIT), [KaTeX](https://katex.org/) (MIT), and [PDF.js](https://mozilla.github.io/pdf.js/) (Apache-2.0).
