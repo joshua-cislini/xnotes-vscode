@@ -512,7 +512,7 @@ function buildGeometry(samples: number[][], cfg: BuildConfig): StrokeGeometry {
 
 // Adapter: build a stroke's geometry from its parsed config. holdEnds and the
 // tool-specific fields are the only per-tool logic.
-export function buildStrokeGeometry(stroke: StrokeItem): StrokeGeometry {
+export function buildStrokeGeometry(stroke: StrokeItem, finished = true): StrokeGeometry {
 	const c = stroke.config;
 	const cfg: BuildConfig = {
 		baseWidth: c.base_width,
@@ -527,7 +527,7 @@ export function buildStrokeGeometry(stroke: StrokeItem): StrokeGeometry {
 		speedScale: stroke.speed_scale ?? 1,
 		smooth: !stroke.straight,
 		holdEnds: stroke.tool === "pen" || stroke.tool === "highlighter",
-		finished: true, // loaded strokes are always finished
+		finished,
 		smoothScale: stroke.smooth_scale || 1,
 	};
 	return buildGeometry(stroke.samples, cfg);

@@ -57,6 +57,7 @@ export async function renderPage(
 	pdf: PdfSource | null,
 	text: PageText | null,
 	math: MathSetter,
+	skipItemIndices?: ReadonlySet<number>,
 ): Promise<MathPlacement[]> {
 	const ctx = canvas.getContext("2d");
 	if (!ctx) throw new Error("2D canvas context unavailable");
@@ -78,7 +79,9 @@ export async function renderPage(
 	const formulas: MathPlacement[] = [];
 	if (text) paintFlowPage(ctx, text.page, text.flow, pageStyle.page_color ?? [255, 255, 255, 255], page.style?.text_color, formulas);
 
-	for (const item of page.items) {
+	for (let i = 0; i < page.items.length; i++) {
+		if (skipItemIndices?.has(i)) continue;
+		const item = page.items[i];
 		switch (item.kind) {
 			case "stroke":
 				drawStroke(ctx, item);
@@ -313,11 +316,16 @@ function addCapsule(ctx: PathTarget, x0: number, y0: number, r0: number, x1: num
 const LEGACY_INK: Rgba = [0, 230, 118, 255];
 
 // The config rgba with the tool alpha scale applied: highlighter uses its
-// highlighter_alpha, every other tool is opaque.
+// highlighter_alpha, other tools use opacity when set.
 function renderColor(stroke: StrokeItem): Rgba {
 	const cfg = stroke.config;
 	const rgba = cfg.rgba ?? LEGACY_INK;
-	const factor = stroke.tool === "highlighter" ? (cfg.highlighter_alpha ?? 0.5) : 1;
+	const factor =
+		stroke.tool === "highlighter"
+			? (cfg.highlighter_alpha ?? 0.5)
+			: typeof cfg.opacity === "number" && Number.isFinite(cfg.opacity)
+				? cfg.opacity
+				: 1;
 	const a = Math.max(0, Math.min(255, Math.round((rgba[3] ?? 255) * factor)));
 	return [rgba[0], rgba[1], rgba[2], a];
 }
@@ -349,10 +357,16 @@ function compositeLayer(
 	ctx.restore();
 }
 
-// Ink Insert space cut shows only on the near side of each cut edge.
-function drawStroke(ctx: CanvasRenderingContext2D, stroke: StrokeItem): void {
+// Render a single stroke. Pass finished=false while drawing live ink, and wetOverlay=true
+// when drawing a highlighter onto a transparent overlay canvas whose CSS mix-blend-mode blends it.
+export function renderStroke(
+	ctx: CanvasRenderingContext2D,
+	stroke: StrokeItem,
+	finished = true,
+	wetOverlay = false,
+): void {
 	const cuts = (stroke.cuts ?? []).filter((c) => c.length >= 4 && Math.hypot(c[2], c[3]) > 1e-9);
-	if (cuts.length === 0) return drawInk(ctx, stroke);
+	if (cuts.length === 0) return drawInk(ctx, stroke, finished, wetOverlay);
 	const shown = clipToCuts(cuts);
 	if (shown.length < 3) return;
 	ctx.save();
@@ -361,8 +375,13 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: StrokeItem): void {
 	for (let i = 1; i < shown.length; i++) ctx.lineTo(shown[i][0], shown[i][1]);
 	ctx.closePath();
 	ctx.clip();
-	drawInk(ctx, stroke);
+	drawInk(ctx, stroke, finished, wetOverlay);
 	ctx.restore();
+}
+
+// Ink Insert space cut shows only on the near side of each cut edge.
+function drawStroke(ctx: CanvasRenderingContext2D, stroke: StrokeItem): void {
+	renderStroke(ctx, stroke, true, false);
 }
 
 // A rect far past any page, cut down to the side of every edge that shows (Sutherland-Hodgman).
@@ -397,8 +416,8 @@ function clipToCuts(cuts: number[][]): number[][] {
 	return poly;
 }
 
-function drawInk(ctx: CanvasRenderingContext2D, stroke: StrokeItem): void {
-	const geom = buildStrokeGeometry(stroke);
+function drawInk(ctx: CanvasRenderingContext2D, stroke: StrokeItem, finished: boolean, wetOverlay: boolean): void {
+	const geom = buildStrokeGeometry(stroke, finished);
 	if (geom.halfWidths.length === 0) return;
 	const color = renderColor(stroke);
 
@@ -416,7 +435,7 @@ function drawInk(ctx: CanvasRenderingContext2D, stroke: StrokeItem): void {
 		return;
 	}
 	const op: GlobalCompositeOperation =
-		stroke.tool === "highlighter"
+		stroke.tool === "highlighter" && !wetOverlay
 			? stroke.config.highlighter_inverse
 				? "screen"
 				: "multiply"

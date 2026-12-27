@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import esbuild from "esbuild";
-import { zipSync, strToU8 } from "fflate";
+import { zipSync, unzipSync, strToU8, strFromU8 } from "fflate";
 
 const root = path.resolve(import.meta.dirname, "..");
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "xnotes-vscode-test-"));
@@ -22,6 +22,46 @@ async function bundleAndImport(entryRel, outName) {
 		external: ["katex", "pdfjs-dist"],
 	});
 	return import(pathToFileURL(outFile).href);
+}
+
+// Parse local file headers directly from a ZIP buffer to verify entry order and compression method.
+function readZipLocalHeaders(u8) {
+	const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+	const headers = [];
+	let off = 0;
+	while (off + 30 <= u8.byteLength) {
+		const sig = view.getUint32(off, true);
+		if (sig !== 0x04034b50) break;
+		const method = view.getUint16(off + 8, true);
+		const compSize = view.getUint32(off + 18, true);
+		const nameLen = view.getUint16(off + 26, true);
+		const extraLen = view.getUint16(off + 28, true);
+		const name = strFromU8(u8.subarray(off + 30, off + 30 + nameLen));
+		headers.push({ name, method, compSize });
+		off = off + 30 + nameLen + extraLen + compSize;
+	}
+	return headers;
+}
+
+class MockEventEmitter {
+	constructor() {
+		this._listeners = [];
+		this.event = (listener) => {
+			this._listeners.push(listener);
+			return {
+				dispose: () => {
+					const i = this._listeners.indexOf(listener);
+					if (i >= 0) this._listeners.splice(i, 1);
+				},
+			};
+		};
+	}
+	fire(data) {
+		for (const l of [...this._listeners]) l(data);
+	}
+	dispose() {
+		this._listeners = [];
+	}
 }
 
 try {
@@ -147,17 +187,22 @@ try {
 	// 5. Verify dist/extension.js activates and registers xnotes.viewer cleanly with mocked vscode
 	console.log("5. Testing dist/extension.js activation...");
 	const registered = [];
-	const mockVscode = {
+	const mockVscodeBase = {
+		EventEmitter: MockEventEmitter,
 		window: {
 			registerCustomEditorProvider(viewType, provider, options) {
 				registered.push({ viewType, provider, options });
 				return { dispose() {} };
 			},
-			showWarningMessage() {},
-			showErrorMessage() {},
+			showWarningMessage: async () => undefined,
+			showErrorMessage: async () => undefined,
 		},
 		workspace: {
-			fs: { readFile: async () => new Uint8Array() },
+			fs: {
+				readFile: async () => new Uint8Array(),
+				writeFile: async () => {},
+				delete: async () => {},
+			},
 			getConfiguration: () => ({ get: (_k, d) => d }),
 			onDidChangeConfiguration: () => ({ dispose() {} }),
 			createFileSystemWatcher: () => ({
@@ -166,9 +211,37 @@ try {
 				dispose() {},
 			}),
 		},
+		commands: {
+			executeCommand: async () => {},
+		},
 		Uri: {
-			joinPath: (base, ...segs) => ({ fsPath: path.join(base.fsPath, ...segs), path: path.posix.join(base.path, ...segs) }),
-			file: (p) => ({ fsPath: p, path: p.replace(/\\/g, "/") }),
+			joinPath: (base, ...segs) => ({
+				fsPath: path.join(base.fsPath, ...segs),
+				path: path.posix.join(base.path, ...segs),
+				scheme: "file",
+				toString() {
+					return `file://${this.path}`;
+				},
+			}),
+			file: (p) => ({
+				fsPath: p,
+				path: p.replace(/\\/g, "/"),
+				scheme: "file",
+				toString() {
+					return `file://${this.path}`;
+				},
+			}),
+			parse: (s) => {
+				const p = s.replace(/^file:\/\//, "");
+				return {
+					fsPath: p,
+					path: p,
+					scheme: "file",
+					toString() {
+						return s;
+					},
+				};
+			},
 		},
 		RelativePattern: class RelativePattern {
 			constructor(base, pattern) {
@@ -180,7 +253,7 @@ try {
 
 	const origLoad = Module._load;
 	Module._load = function (request, parent, isMain) {
-		if (request === "vscode") return mockVscode;
+		if (request === "vscode") return mockVscodeBase;
 		return origLoad.call(this, request, parent, isMain);
 	};
 	try {
@@ -201,6 +274,443 @@ try {
 		Module._load = origLoad;
 	}
 	console.log("   OK");
+
+	// 6. Test archive.ts lossless round-trip + entry order & compression method
+	console.log("6. Testing archive.ts lossless round-trip...");
+	const { readXNoteArchive, writeXNoteArchive, collectRenderAssetNames } = await bundleAndImport(
+		"src/core/archive.ts",
+		"archive.mjs",
+	);
+	const richManifest = {
+		format: "xnote",
+		version: 1,
+		writer: 67,
+		dpi: 150,
+		has_pdf: true,
+		margins: { left: 0.05, right: 0.05 },
+		new_page_size: { size: "a4", orientation: "portrait", custom_width_mm: 210, custom_height_mm: 297 },
+		new_page_style: "previous",
+		bookmarks: [{ page: 0, label: "Intro" }],
+		pages: [
+			{
+				width: 1240,
+				height: 1754,
+				pdf_page: 0,
+				text_margins: { left: 10, top: 10, right: 10, bottom: 10 },
+				deleted: 123456,
+				deleted_from: 2,
+				deleted_bookmarks: ["Old"],
+				items: [
+					{ kind: "image", asset: "assets/image-000.png", rect: [0, 0, 50, 50], src_w: 1, src_h: 1, angle: 0, id: 1, locked: true, group: 7 },
+					{ kind: "audio", asset: "assets/audio-000.m4a", rect: [10, 10, 120, 40], rid: 3, name: "Lecture" },
+					{ kind: "tape", mode: "straight", points: [[0, 0], [50, 0]], width: 35, rgba: [200, 100, 50, 255] },
+					{
+						kind: "shape",
+						shape: "polyline",
+						start: [0, 0],
+						end: [10, 10],
+						stroke_rgba: [0, 0, 0, 255],
+						stroke_width: 2,
+						fill_rgba: null,
+						id: 2,
+						locked: false,
+						group: 7,
+						connector: { routing: "straight", from: { at: [0, 0], item: 1, point: 0 }, to: { at: [10, 10] } },
+					},
+				],
+			},
+		],
+	};
+	const flowXmlBytes = strToU8('<?xml version="1.0" encoding="UTF-8"?><office:document-content/>');
+	const xfdfBytes = strToU8('<?xml version="1.0" encoding="UTF-8"?><xfdf/>');
+	const tplBytes = strToU8("template: cornell\n");
+	const audioBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+	const fakePdfBytes = strToU8("%PDF-1.4\n%fake\n");
+	const origZip = zipSync({
+		"manifest.json": strToU8(JSON.stringify(richManifest)),
+		"flow.xml": flowXmlBytes,
+		"markups.xfdf": xfdfBytes,
+		"templates/cornell.xtemplate": tplBytes,
+		"assets/image-000.png": png1x1,
+		"assets/audio-000.m4a": audioBytes,
+		"assets/source.pdf": fakePdfBytes,
+	});
+	const parsedArch = readXNoteArchive(origZip);
+	parsedArch.manifest.pages[0].items.push({
+		kind: "stroke",
+		tool: "pen",
+		config: { base_width: 3, pressure_enabled: false, pressure_min_factor: 0.35, direction_strength: 0, rgba: [0, 0, 0, 255] },
+		samples: [[1, 2, 1], [3, 4, 1]],
+	});
+	const roundTrippedBytes = writeXNoteArchive(parsedArch);
+	const headers = readZipLocalHeaders(roundTrippedBytes);
+	assert.ok(headers.length === 7, `Expected 7 zip entries, got ${headers.length}`);
+	assert.equal(headers[headers.length - 1].name, "manifest.json", "manifest.json must be written LAST");
+	assert.equal(headers[headers.length - 1].method, 8, "manifest.json must be DEFLATED (method 8)");
+	for (const h of headers) {
+		if (h.name.startsWith("assets/")) {
+			assert.equal(h.method, 0, `${h.name} must be STORED (method 0)`);
+		}
+	}
+	const assetHeadersEnd = headers.findIndex((h) => !h.name.startsWith("assets/"));
+	assert.equal(assetHeadersEnd, 3, "All 3 assets/* entries must precede non-asset entries");
+	const unzipped = unzipSync(roundTrippedBytes);
+	assert.deepEqual(unzipped["flow.xml"], flowXmlBytes, "flow.xml must round-trip byte-identically");
+	assert.deepEqual(unzipped["markups.xfdf"], xfdfBytes, "markups.xfdf must round-trip byte-identically");
+	assert.deepEqual(unzipped["templates/cornell.xtemplate"], tplBytes, "template must round-trip byte-identically");
+	assert.deepEqual(unzipped["assets/image-000.png"], png1x1, "image must round-trip byte-identically");
+	assert.deepEqual(unzipped["assets/audio-000.m4a"], audioBytes, "audio must round-trip byte-identically");
+	assert.deepEqual(unzipped["assets/source.pdf"], fakePdfBytes, "source.pdf must round-trip byte-identically");
+	const rtManifest = JSON.parse(strFromU8(unzipped["manifest.json"]));
+	assert.equal(rtManifest.writer, 67);
+	assert.deepEqual(rtManifest.margins, richManifest.margins);
+	assert.equal(rtManifest.new_page_style, "previous");
+	assert.equal(rtManifest.pages[0].deleted, 123456);
+	assert.deepEqual(rtManifest.pages[0].text_margins, richManifest.pages[0].text_margins);
+	assert.equal(rtManifest.pages[0].items.length, 5);
+	assert.equal(rtManifest.pages[0].items[1].kind, "audio");
+	assert.equal(rtManifest.pages[0].items[2].kind, "tape");
+	assert.deepEqual(rtManifest.pages[0].items[3].connector, richManifest.pages[0].items[3].connector);
+	const renderNames = collectRenderAssetNames(rtManifest);
+	assert.ok(renderNames.has("assets/image-000.png"));
+	assert.ok(renderNames.has("assets/source.pdf"));
+	assert.ok(!renderNames.has("assets/audio-000.m4a"));
+	console.log("   OK");
+
+	// 7. Test edits.ts apply/revert symmetry & bookmark shifting & rounding
+	console.log("7. Testing edits.ts apply/revert symmetry...");
+	const {
+		applyEdit,
+		revertEdit,
+		shiftBookmarksForInsert,
+		shiftBookmarksForDelete,
+		createBlankPage,
+		roundStrokeSamples,
+	} = await bundleAndImport("src/core/edits.ts", "edits.mjs");
+	const editDoc = {
+		format: "xnote",
+		version: 1,
+		dpi: 150,
+		bookmarks: [
+			{ page: 0, label: "P1" },
+			{ page: 1, label: "P2" },
+			"opaque-bookmark",
+		],
+		pages: [
+			{ width: 1000, height: 1400, pdf_page: null, items: [] },
+			{ width: 1000, height: 1400, pdf_page: null, items: [] },
+		],
+	};
+	const strokeA = {
+		kind: "stroke",
+		tool: "pen",
+		config: { base_width: 3, pressure_enabled: false, pressure_min_factor: 0.35, direction_strength: 0, rgba: [0, 0, 0, 255] },
+		samples: [[1, 1, 1], [5, 5, 1]],
+	};
+	const strokeB = { ...strokeA, samples: [[10, 10, 1], [20, 20, 1]] };
+	const addA = { type: "addStroke", pageIndex: 0, itemIndex: 0, stroke: strokeA };
+	const addB = { type: "addStroke", pageIndex: 0, itemIndex: 1, stroke: strokeB };
+	applyEdit(editDoc, addA);
+	applyEdit(editDoc, addB);
+	assert.equal(editDoc.pages[0].items.length, 2);
+	const rem = { type: "removeItems", pageIndex: 0, removed: [{ index: 0, item: strokeA }, { index: 1, item: strokeB }] };
+	applyEdit(editDoc, rem);
+	assert.equal(editDoc.pages[0].items.length, 0);
+	revertEdit(editDoc, rem);
+	assert.equal(editDoc.pages[0].items.length, 2);
+	assert.deepEqual(editDoc.pages[0].items[0], strokeA);
+	assert.deepEqual(editDoc.pages[0].items[1], strokeB);
+
+	const blank = createBlankPage(editDoc);
+	assert.equal(blank.width, 1000);
+	assert.equal(blank.height, 1400);
+	assert.equal(blank.pdf_page, null);
+	const origBms = structuredClone(editDoc.bookmarks);
+	const afterInsBms = shiftBookmarksForInsert(origBms, 1);
+	const insPage = { type: "addPage", pageIndex: 1, page: blank, prevBookmarks: origBms, nextBookmarks: afterInsBms };
+	applyEdit(editDoc, insPage);
+	assert.equal(editDoc.pages.length, 3);
+	assert.equal(editDoc.bookmarks[0].page, 0);
+	assert.equal(editDoc.bookmarks[1].page, 2);
+	assert.equal(editDoc.bookmarks[2], "opaque-bookmark");
+	revertEdit(editDoc, insPage);
+	assert.equal(editDoc.pages.length, 2);
+	assert.deepEqual(editDoc.bookmarks, origBms);
+
+	const afterDelBms = shiftBookmarksForDelete(origBms, 1);
+	const delPage = {
+		type: "deletePage",
+		pageIndex: 1,
+		page: structuredClone(editDoc.pages[1]),
+		prevBookmarks: origBms,
+		nextBookmarks: afterDelBms,
+	};
+	applyEdit(editDoc, delPage);
+	assert.equal(editDoc.pages.length, 1);
+	assert.equal(editDoc.bookmarks.length, 2);
+	revertEdit(editDoc, delPage);
+	assert.equal(editDoc.pages.length, 2);
+	assert.deepEqual(editDoc.bookmarks, origBms);
+
+	assert.deepEqual(roundStrokeSamples([[1.23456, 7.89123, 0.45678, 12.6, 0.8765]], false), [[1.23, 7.89, 0.457]]);
+	assert.deepEqual(roundStrokeSamples([[1.23456, 7.89123, 0.45678, 12.6, 0.8765]], true), [[1.23, 7.89, 0.457, 13, 0.877]]);
+	console.log("   OK");
+
+	// 8. Test hitTest.ts stroke eraser hit-testing
+	console.log("8. Testing hitTest.ts stroke eraser...");
+	const { strokeIntersectsCircle, findHitStrokeIndices } = await bundleAndImport(
+		"src/core/hitTest.ts",
+		"hitTest.mjs",
+	);
+	const baseStroke = {
+		kind: "stroke",
+		tool: "pen",
+		config: { base_width: 4, pressure_enabled: false, pressure_min_factor: 1, direction_strength: 0 },
+		samples: [[0, 0, 1], [100, 0, 1]],
+	};
+	assert.equal(strokeIntersectsCircle(baseStroke, 50, 5, 6), true, "segment hit");
+	assert.equal(strokeIntersectsCircle(baseStroke, 50, 50, 6), false, "miss");
+	assert.equal(strokeIntersectsCircle({ ...baseStroke, samples: [[10, 10, 1]] }, 14, 10, 4), true, "single-dot hit");
+	assert.equal(strokeIntersectsCircle({ ...baseStroke, locked: true }, 50, 0, 10), false, "locked must be skipped");
+	const cutStroke = { ...baseStroke, cuts: [[40, 0, 1, 0]] }; // keeps x <= 40 + reach
+	assert.equal(strokeIntersectsCircle(cutStroke, 20, 0, 6), true, "kept side of cut");
+	assert.equal(strokeIntersectsCircle(cutStroke, 80, 0, 6), false, "clipped side of cut");
+	assert.deepEqual(findHitStrokeIndices([baseStroke, { ...baseStroke, locked: true }], 50, 0, 5), [0]);
+	assert.deepEqual(findHitStrokeIndices([baseStroke], 50, 0, 5, new Set([0])), []);
+	console.log("   OK");
+
+	// 9. Test tools.ts config & smoothScaleFor
+	console.log("9. Testing tools.ts config & smoothScaleFor()...");
+	const { createDefaultToolState, createStrokeItem, smoothScaleFor } = await bundleAndImport(
+		"src/core/tools.ts",
+		"tools.mjs",
+	);
+	assert.equal(smoothScaleFor(0.5), 1);
+	assert.equal(smoothScaleFor(2), 0.5);
+	assert.equal(smoothScaleFor(0), 1);
+	assert.equal(smoothScaleFor(NaN), 1);
+
+	const state = createDefaultToolState();
+	state.activeTool = "pen";
+	for (const tip of ["pen", "calligraphy", "taper", "dashed"]) {
+		state.penTip = tip;
+		state.penNeon = tip === "pen";
+		const item = createStrokeItem(state, [[0, 0, 0.5], [10, 10, 0.8]], { zoom: 2, isStylus: true, roundSamples: true });
+		assert.equal(item.tool, tip);
+		assert.equal(item.smooth_scale, 0.5);
+		assert.equal(item.config.pressure_enabled, tip !== "dashed");
+		if (tip === "calligraphy") assert.equal(item.config.direction_strength, 0.6);
+		if (tip === "taper") assert.equal(item.config.taper_enabled, true);
+		if (tip === "dashed") {
+			assert.equal(item.config.dash_length, 10);
+			assert.equal(item.config.dash_gap, 8);
+		}
+		if (tip === "pen") assert.equal(item.config.neon, true);
+	}
+	state.activeTool = "highlighter";
+	state.highlighterInverse = true;
+	const hl = createStrokeItem(state, [[0, 0, 1], [10, 0, 1]], { zoom: 1, isStylus: false, roundSamples: true });
+	assert.equal(hl.tool, "highlighter");
+	assert.equal(hl.config.highlighter_inverse, true);
+	assert.equal(hl.config.pressure_enabled, false);
+	assert.equal(hl.smooth_scale, undefined);
+	console.log("   OK");
+
+	// 10. Full XNoteEditorProvider CustomEditorProvider lifecycle test
+	console.log("10. Testing XNoteEditorProvider full lifecycle...");
+	const fsStore = new Map();
+	const noteUri = mockVscodeBase.Uri.file("/virtual/note.xnote");
+	const copyUri = mockVscodeBase.Uri.file("/virtual/copy.xnote");
+	const backupUri = mockVscodeBase.Uri.file("/virtual/backup.xnote");
+	fsStore.set(noteUri.toString(), origZip);
+
+	let watcherChangeCb = null;
+	let warnings = [];
+	let executedCommands = [];
+	let providerRef = null;
+	const lifecycleVscode = {
+		...mockVscodeBase,
+		window: {
+			...mockVscodeBase.window,
+			registerCustomEditorProvider(_viewType, provider) {
+				providerRef = provider;
+				return { dispose() {} };
+			},
+			showWarningMessage: async (msg) => {
+				warnings.push(msg);
+				return undefined;
+			},
+		},
+		workspace: {
+			...mockVscodeBase.workspace,
+			fs: {
+				readFile: async (uri) => {
+					const b = fsStore.get(uri.toString());
+					if (!b) throw new Error(`ENOENT: ${uri.toString()}`);
+					return b;
+				},
+				writeFile: async (uri, bytes) => {
+					fsStore.set(uri.toString(), bytes.slice());
+				},
+				delete: async (uri) => {
+					fsStore.delete(uri.toString());
+				},
+			},
+			createFileSystemWatcher: () => ({
+				onDidChange: (cb) => {
+					watcherChangeCb = cb;
+					return { dispose() {} };
+				},
+				onDidCreate: () => ({ dispose() {} }),
+				dispose() {},
+			}),
+		},
+		commands: {
+			executeCommand: async (cmd) => {
+				executedCommands.push(cmd);
+			},
+		},
+	};
+
+	const origLoad2 = Module._load;
+	Module._load = function (request, parent, isMain) {
+		if (request === "vscode") return lifecycleVscode;
+		return origLoad2.call(this, request, parent, isMain);
+	};
+	try {
+		const extPath = path.join(root, "dist/extension.js");
+		const require = Module.createRequire(import.meta.url);
+		delete require.cache[require.resolve(extPath)];
+		const ext = require(extPath);
+		ext.activate({
+			extensionUri: { fsPath: root, path: root.replace(/\\/g, "/") },
+			subscriptions: [],
+		});
+		assert.ok(providerRef, "provider must be registered");
+
+		const editEvents = [];
+		providerRef.onDidChangeCustomDocument((ev) => editEvents.push(ev));
+
+		const customDoc = await providerRef.openCustomDocument(noteUri, { backupId: undefined }, { isCancellationRequested: false });
+		assert.equal(customDoc.isDirty, false);
+
+		const sentMessages = [];
+		let onWebviewMsg = null;
+		let onPanelDispose = null;
+		const fakePanel = {
+			webview: {
+				cspSource: "vscode-resource:",
+				options: {},
+				html: "",
+				asWebviewUri: (u) => u,
+				postMessage: async (m) => {
+					sentMessages.push(m);
+					return true;
+				},
+				onDidReceiveMessage: (cb) => {
+					onWebviewMsg = cb;
+					return { dispose() {} };
+				},
+			},
+			onDidDispose: (cb) => {
+				onPanelDispose = cb;
+			},
+		};
+
+		providerRef.resolveCustomEditor(customDoc, fakePanel);
+		onWebviewMsg({ type: "ready" });
+		await new Promise((r) => setTimeout(r, 20));
+
+		const loadMsg = sentMessages.find((m) => m.type === "load");
+		assert.ok(loadMsg, "Expected load message after ready");
+		assert.ok("assets/image-000.png" in loadMsg.assets, "Image asset should be sent");
+		assert.ok("assets/source.pdf" in loadMsg.assets, "Source PDF should be sent");
+		assert.ok(!("assets/audio-000.m4a" in loadMsg.assets), "Audio asset must NOT be sent");
+		assert.ok(!("templates/cornell.xtemplate" in loadMsg.assets), "Template must NOT be sent");
+
+		// Emit edit
+		const newStroke = {
+			kind: "stroke",
+			tool: "pen",
+			config: { base_width: 3, pressure_enabled: false, pressure_min_factor: 0.35, direction_strength: 0, rgba: [10, 20, 30, 255] },
+			samples: [[5, 5, 1], [15, 15, 1]],
+		};
+		const edit = { type: "addStroke", pageIndex: 0, itemIndex: customDoc.archive.manifest.pages[0].items.length, stroke: newStroke };
+		onWebviewMsg({ type: "edit", edit });
+		assert.equal(editEvents.length, 1);
+		assert.equal(customDoc.isDirty, true);
+		assert.equal(sentMessages[sentMessages.length - 1].type, "historyState");
+		assert.equal(sentMessages[sentMessages.length - 1].canUndo, true);
+
+		// Undo & redo
+		editEvents[0].undo();
+		assert.equal(customDoc.isDirty, false);
+		assert.equal(sentMessages[sentMessages.length - 1].type, "applyEdit");
+		assert.equal(sentMessages[sentMessages.length - 1].direction, "undo");
+
+		editEvents[0].redo();
+		assert.equal(customDoc.isDirty, true);
+		assert.equal(sentMessages[sentMessages.length - 1].direction, "redo");
+
+		// undo/redo command forwarding
+		onWebviewMsg({ type: "undo" });
+		onWebviewMsg({ type: "redo" });
+		assert.deepEqual(executedCommands, ["undo", "redo"]);
+
+		// Save
+		await providerRef.saveCustomDocument(customDoc, { isCancellationRequested: false });
+		assert.equal(customDoc.isDirty, false);
+		const savedArchive = readXNoteArchive(fsStore.get(noteUri.toString()));
+		assert.equal(savedArchive.manifest.pages[0].items.length, 5);
+		assert.ok(savedArchive.entries.has("assets/audio-000.m4a"));
+		assert.ok(savedArchive.entries.has("templates/cornell.xtemplate"));
+
+		// Watcher suppression right after save
+		const msgCountBeforeSelfChange = sentMessages.length;
+		watcherChangeCb?.();
+		await new Promise((r) => setTimeout(r, 320));
+		assert.equal(sentMessages.length, msgCountBeforeSelfChange, "Self-write must not trigger reload");
+
+		// Save As
+		await providerRef.saveCustomDocumentAs(customDoc, copyUri, { isCancellationRequested: false });
+		assert.ok(fsStore.has(copyUri.toString()));
+
+		// Backup & delete
+		const backup = await providerRef.backupCustomDocument(customDoc, { destination: backupUri }, { isCancellationRequested: false });
+		assert.ok(fsStore.has(backupUri.toString()));
+		await backup.delete();
+		assert.ok(!fsStore.has(backupUri.toString()));
+
+		// Dirty state warning on external change (wait past self-write suppression)
+		const edit2 = { type: "addStroke", pageIndex: 0, itemIndex: customDoc.archive.manifest.pages[0].items.length, stroke: newStroke };
+		onWebviewMsg({ type: "edit", edit: edit2 });
+		assert.equal(customDoc.isDirty, true);
+		await new Promise((r) => setTimeout(r, 1050));
+		warnings = [];
+		watcherChangeCb?.();
+		await new Promise((r) => setTimeout(r, 320));
+		assert.ok(warnings.some((w) => w.includes("changed on disk")), "Expected dirty conflict warning");
+		assert.equal(customDoc.archive.manifest.pages[0].items.length, 6, "Dirty edits must not be clobbered");
+
+		// Revert
+		await providerRef.revertCustomDocument(customDoc, { isCancellationRequested: false });
+		assert.equal(customDoc.isDirty, false);
+		assert.equal(customDoc.archive.manifest.pages[0].items.length, 5);
+
+		// Clean external change reloads automatically
+		fsStore.set(noteUri.toString(), origZip);
+		const msgCountBeforeExtReload = sentMessages.length;
+		watcherChangeCb?.();
+		await new Promise((r) => setTimeout(r, 320));
+		assert.ok(sentMessages.slice(msgCountBeforeExtReload).some((m) => m.type === "load"), "Clean external change should reload");
+		assert.equal(customDoc.archive.manifest.pages[0].items.length, 4);
+
+		onPanelDispose?.();
+	} finally {
+		Module._load = origLoad2;
+	}
+	console.log("   OK");
+
 	console.log("\nAll smoke tests passed!");
 } finally {
 	fs.rmSync(tmpDir, { recursive: true, force: true });
