@@ -1,5 +1,6 @@
 import { roundStrokeSamples } from "./edits.ts";
-import type { Item, StrokeItem } from "./manifestTypes.ts";
+import type { Item, StrokeItem, TapeItem } from "./manifestTypes.ts";
+import { tapeIntersectsCircle } from "./tapeAudio.ts";
 
 // Pure geometric hit-testing for whole-stroke and partial/area erasers.
 // Respects stroke.locked and Insert-space stroke.cuts edges.
@@ -85,6 +86,29 @@ export function findHitStrokeIndices(
 		if (alreadyHit?.has(i)) continue;
 		const item = items[i];
 		if (item && item.kind === "stroke" && strokeIntersectsCircle(item, cx, cy, radius)) {
+			hits.push(i);
+		}
+	}
+	return hits;
+}
+
+// Matching xnotes-android EraseRule.kt: takes unlocked strokes and tape (whole), never images/text/audio.
+export function findHitErasableIndices(
+	items: Item[],
+	cx: number,
+	cy: number,
+	radius: number,
+	alreadyHit?: ReadonlySet<number>,
+	peeledTapes?: ReadonlySet<TapeItem>,
+): number[] {
+	const hits: number[] = [];
+	for (let i = 0; i < items.length; i++) {
+		if (alreadyHit?.has(i)) continue;
+		const item = items[i];
+		if (!item || item.locked) continue;
+		if (item.kind === "stroke" && strokeIntersectsCircle(item, cx, cy, radius)) {
+			hits.push(i);
+		} else if (item.kind === "tape" && tapeIntersectsCircle(item, cx, cy, radius, peeledTapes?.has(item) ?? false)) {
 			hits.push(i);
 		}
 	}

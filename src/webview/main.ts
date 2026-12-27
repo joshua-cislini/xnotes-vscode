@@ -22,6 +22,7 @@ type HostMessage =
 	| { type: "applyEdit"; direction: "undo" | "redo"; edit: XNoteEdit; canUndo: boolean; canRedo: boolean }
 	| { type: "historyState"; canUndo: boolean; canRedo: boolean }
 	| { type: "config"; renderScale: number }
+	| { type: "assetData"; asset: string; base64: string | null; error?: string }
 	| { type: "error"; message: string };
 
 function decodeBase64Bytes(base64: string): Uint8Array {
@@ -43,6 +44,7 @@ const viewer = new XNoteViewer(root, {
 	onUndo: () => vscode.postMessage({ type: "undo" }),
 	onRedo: () => vscode.postMessage({ type: "redo" }),
 	onReload: () => vscode.postMessage({ type: "reload" }),
+	onRequestAsset: (asset) => vscode.postMessage({ type: "requestAsset", asset }),
 	onNotify: (level, message) => vscode.postMessage({ type: "notify", level, message }),
 });
 
@@ -75,6 +77,9 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
 			break;
 		case "config":
 			void viewer.setRenderScale(msg.renderScale);
+			break;
+		case "assetData":
+			viewer.handleAssetData(msg.asset, msg.base64 ? decodeBase64Bytes(msg.base64) : null, msg.error);
 			break;
 		case "error":
 			viewer.showError(msg.message);

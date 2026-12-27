@@ -9,8 +9,31 @@ import type { TextFlow } from "./flow.ts";
 import { paintFlowPage, type PageFlow } from "./flowLayout.ts";
 import type { MathPlacement, MathSetter } from "./math.ts";
 import { buildStrokeGeometry, type StrokeGeometry } from "./strokeEngine.ts";
+import {
+	AUDIO_PILL_LAYOUT,
+	audioLookForPaper,
+	audioPeakAt,
+	decodeBase64Peaks,
+	formatAudioTime,
+	TAPE_CORNER,
+	TAPE_DASH_GAP,
+	TAPE_DASH_ON,
+	TAPE_DEFAULT_WIDTH,
+	TAPE_DOT_PITCH,
+	TAPE_DOT_RADIUS,
+	TAPE_GRID_LINE,
+	TAPE_GRID_PITCH,
+	TAPE_OUTLINE_WIDTH,
+	TAPE_STRIPE_BAND,
+	TAPE_STRIPE_PITCH,
+	tapeAxes,
+	tapeBounds,
+	tapeCoverColor,
+	tapePrintColor,
+} from "./tapeAudio.ts";
 import { fontFamily, PT_TO_PX, rgbaCss } from "./text.ts";
 import type {
+	AudioItem,
 	FillItem,
 	ImageItem,
 	Page,
@@ -20,6 +43,7 @@ import type {
 	ShapeItem,
 	StrokeItem,
 	TableItem,
+	TapeItem,
 	TextItem,
 } from "./types.ts";
 
@@ -44,6 +68,12 @@ export interface PageText {
 	page: PageFlow;
 }
 
+// View-only render state that is never saved in the .xnote manifest.
+export interface PageRenderState {
+	peeledTapes?: ReadonlySet<TapeItem>;
+	audioPlayback?: { item: AudioItem; playing: boolean; playheadMs: number } | null;
+}
+
 // Render one page onto the canvas. `scale` is the backing-store multiplier
 // (device pixel ratio times a quality factor); page units map 1:1 to CSS px.
 // Formulas are returned rather than drawn, for the caller to mount over the canvas.
@@ -58,6 +88,7 @@ export async function renderPage(
 	text: PageText | null,
 	math: MathSetter,
 	skipItemIndices?: ReadonlySet<number>,
+	renderState?: PageRenderState,
 ): Promise<MathPlacement[]> {
 	const ctx = canvas.getContext("2d");
 	if (!ctx) throw new Error("2D canvas context unavailable");
@@ -68,6 +99,7 @@ export async function renderPage(
 	ctx.clearRect(0, 0, page.width, page.height);
 
 	const pageStyle = resolvePageStyle(style, page.style, writer);
+	const paperColor = pageStyle.page_color ?? [255, 255, 255, 255];
 	if (pdf && page.pdf_page != null) {
 		drawPaper(ctx, page, pageStyle);
 		drawRulingInRooms(ctx, page, pageStyle);
@@ -77,7 +109,7 @@ export async function renderPage(
 	}
 
 	const formulas: MathPlacement[] = [];
-	if (text) paintFlowPage(ctx, text.page, text.flow, pageStyle.page_color ?? [255, 255, 255, 255], page.style?.text_color, formulas);
+	if (text) paintFlowPage(ctx, text.page, text.flow, paperColor, page.style?.text_color, formulas);
 
 	for (let i = 0; i < page.items.length; i++) {
 		if (skipItemIndices?.has(i)) continue;
@@ -101,6 +133,14 @@ export async function renderPage(
 			case "fill":
 				drawFill(ctx, item);
 				break;
+			case "tape":
+				renderTape(ctx, item, renderState?.peeledTapes?.has(item) ?? false);
+				break;
+			case "audio": {
+				const pb = renderState?.audioPlayback;
+				renderAudio(ctx, item, paperColor, pb && pb.item === item ? pb : null);
+				break;
+			}
 		}
 	}
 	return formulas;
@@ -912,6 +952,371 @@ function drawTable(ctx: CanvasRenderingContext2D, item: TableItem): void {
 		ctx.lineTo(x + w, cy);
 		ctx.stroke();
 	}
+	ctx.restore();
+}
+
+// ── tape ────────────────────────────────────────────────────────────────────
+
+function traceCapsulePath(ctx: CanvasRenderingContext2D, len: number, half: number): void {
+	ctx.beginPath();
+	if (len < 1e-6) {
+		ctx.arc(0, 0, half, 0, Math.PI * 2);
+	} else {
+		ctx.arc(len, 0, half, -Math.PI / 2, Math.PI / 2, false);
+		ctx.arc(0, 0, half, Math.PI / 2, (Math.PI * 3) / 2, false);
+		ctx.closePath();
+	}
+}
+
+function traceRoundedAxisBox(ctx: CanvasRenderingContext2D, len: number, half: number): void {
+	const r = Math.max(0, Math.min(TAPE_CORNER, half, len / 2));
+	const x0 = -half;
+	const y0 = -half;
+	const w = len + 0;
+	const h = half * 2;
+	void x0;
+	ctx.beginPath();
+	ctx.moveTo(r, y0);
+	ctx.lineTo(w - r, y0);
+	ctx.quadraticCurveTo(w, y0, w, y0 + r);
+	ctx.lineTo(w, y0 + h - r);
+	ctx.quadraticCurveTo(w, y0 + h, w - r, y0 + h);
+	ctx.lineTo(r, y0 + h);
+	ctx.quadraticCurveTo(0, y0 + h, 0, y0 + h - r);
+	ctx.lineTo(0, y0 + r);
+	ctx.quadraticCurveTo(0, y0, r, y0);
+	ctx.closePath();
+}
+
+function drawTapePatternLocal(
+	ctx: CanvasRenderingContext2D,
+	pattern: string,
+	minX: number,
+	minY: number,
+	maxX: number,
+	maxY: number,
+	printCss: string,
+): void {
+	ctx.fillStyle = printCss;
+	if (pattern === "stripes") {
+		const lo = minX + minY;
+		const hi = maxX + maxY;
+		let k = Math.floor((lo - TAPE_STRIPE_BAND) / TAPE_STRIPE_PITCH);
+		while (k * TAPE_STRIPE_PITCH <= hi) {
+			const s0 = k * TAPE_STRIPE_PITCH;
+			const s1 = s0 + TAPE_STRIPE_BAND;
+			ctx.beginPath();
+			ctx.moveTo(s0 - maxY, maxY);
+			ctx.lineTo(s1 - maxY, maxY);
+			ctx.lineTo(s1 - minY, minY);
+			ctx.lineTo(s0 - minY, minY);
+			ctx.closePath();
+			ctx.fill();
+			k++;
+		}
+	} else if (pattern === "dots") {
+		let j = Math.floor((minY - TAPE_DOT_RADIUS) / TAPE_DOT_PITCH);
+		while (j * TAPE_DOT_PITCH <= maxY + TAPE_DOT_RADIUS) {
+			const shift = j % 2 !== 0 ? TAPE_DOT_PITCH / 2 : 0;
+			let i = Math.floor((minX - TAPE_DOT_RADIUS - shift) / TAPE_DOT_PITCH);
+			while (i * TAPE_DOT_PITCH + shift <= maxX + TAPE_DOT_RADIUS) {
+				const cx = i * TAPE_DOT_PITCH + shift;
+				const cy = j * TAPE_DOT_PITCH;
+				ctx.beginPath();
+				ctx.arc(cx, cy, TAPE_DOT_RADIUS, 0, Math.PI * 2);
+				ctx.fill();
+				i++;
+			}
+			j++;
+		}
+	} else if (pattern === "grid") {
+		const halfLine = TAPE_GRID_LINE / 2;
+		let i = Math.floor(minX / TAPE_GRID_PITCH);
+		while (i * TAPE_GRID_PITCH <= maxX + halfLine) {
+			const gx = i * TAPE_GRID_PITCH;
+			ctx.fillRect(gx - halfLine, minY - 1, TAPE_GRID_LINE, maxY - minY + 2);
+			i++;
+		}
+		let j = Math.floor(minY / TAPE_GRID_PITCH);
+		while (j * TAPE_GRID_PITCH <= maxY + halfLine) {
+			const gy = j * TAPE_GRID_PITCH;
+			ctx.fillRect(minX - 1, gy - halfLine, maxX - minX + 2, TAPE_GRID_LINE);
+			j++;
+		}
+	}
+}
+
+function traceFreehandStroke(ctx: CanvasRenderingContext2D, pts: [number, number][]): void {
+	ctx.beginPath();
+	ctx.moveTo(pts[0][0], pts[0][1]);
+	for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+}
+
+function drawFreehandPeeledOutline(ctx: CanvasRenderingContext2D, pts: [number, number][], half: number): void {
+	if (pts.length === 1) {
+		ctx.beginPath();
+		ctx.arc(pts[0][0], pts[0][1], half, 0, Math.PI * 2);
+		ctx.stroke();
+		return;
+	}
+	const left: [number, number][] = [];
+	const right: [number, number][] = [];
+	for (let i = 0; i < pts.length; i++) {
+		const prev = pts[Math.max(0, i - 1)];
+		const next = pts[Math.min(pts.length - 1, i + 1)];
+		const dx = next[0] - prev[0];
+		const dy = next[1] - prev[1];
+		const len = Math.hypot(dx, dy);
+		const nx = len < 1e-6 ? 0 : -dy / len;
+		const ny = len < 1e-6 ? 1 : dx / len;
+		left.push([pts[i][0] + nx * half, pts[i][1] + ny * half]);
+		right.push([pts[i][0] - nx * half, pts[i][1] - ny * half]);
+	}
+	const startAngle = Math.atan2(pts[0][1] - pts[1][1], pts[0][0] - pts[1][0]);
+	const endAngle = Math.atan2(
+		pts[pts.length - 1][1] - pts[pts.length - 2][1],
+		pts[pts.length - 1][0] - pts[pts.length - 2][0],
+	);
+	ctx.beginPath();
+	ctx.moveTo(left[0][0], left[0][1]);
+	for (let i = 1; i < left.length; i++) ctx.lineTo(left[i][0], left[i][1]);
+	ctx.arc(pts[pts.length - 1][0], pts[pts.length - 1][1], half, endAngle + Math.PI / 2, endAngle - Math.PI / 2, true);
+	for (let i = right.length - 1; i >= 0; i--) ctx.lineTo(right[i][0], right[i][1]);
+	ctx.arc(pts[0][0], pts[0][1], half, startAngle + Math.PI / 2, startAngle - Math.PI / 2, true);
+	ctx.closePath();
+	ctx.stroke();
+}
+
+export function renderTape(ctx: CanvasRenderingContext2D, item: TapeItem, peeled = false): void {
+	const pts = item.points;
+	if (!pts || pts.length === 0) return;
+	const width = Math.max(1, item.width || TAPE_DEFAULT_WIDTH);
+	const half = width / 2;
+	const cover = tapeCoverColor(item.rgba ?? [255, 194, 71, 255]);
+	const coverCss = cssOpaque(cover);
+	const pattern = item.pattern ?? "solid";
+
+	ctx.save();
+	if (peeled) {
+		ctx.strokeStyle = coverCss;
+		ctx.lineWidth = TAPE_OUTLINE_WIDTH;
+		ctx.setLineDash([TAPE_DASH_ON, TAPE_DASH_GAP]);
+		ctx.lineCap = "round";
+		ctx.lineJoin = "round";
+		if (item.mode === "freehand") {
+			drawFreehandPeeledOutline(ctx, pts, half);
+		} else {
+			const a = pts[0];
+			const b = pts.length >= 2 ? pts[pts.length - 1] : a;
+			const { ux, uy, len } = tapeAxes(a, b);
+			ctx.translate(a[0], a[1]);
+			ctx.rotate(Math.atan2(uy, ux));
+			if (item.mode === "rectangle") traceRoundedAxisBox(ctx, len, half);
+			else traceCapsulePath(ctx, len, half);
+			ctx.stroke();
+		}
+		ctx.restore();
+		return;
+	}
+
+	if (item.mode === "freehand") {
+		if (pattern === "solid" || typeof document === "undefined") {
+			if (pts.length === 1) {
+				ctx.fillStyle = coverCss;
+				ctx.beginPath();
+				ctx.arc(pts[0][0], pts[0][1], half, 0, Math.PI * 2);
+				ctx.fill();
+			} else {
+				ctx.strokeStyle = coverCss;
+				ctx.lineWidth = width;
+				ctx.lineCap = "round";
+				ctx.lineJoin = "round";
+				traceFreehandStroke(ctx, pts);
+				ctx.stroke();
+			}
+		} else {
+			const b = tapeBounds(item);
+			if (b) {
+				const t = ctx.getTransform();
+				const dpr = Math.max(1, Math.min(3, Math.hypot(t.a, t.b)));
+				const pad = 2;
+				const ox = Math.floor(b.x - pad);
+				const oy = Math.floor(b.y - pad);
+				const ow = Math.max(1, Math.ceil(b.w + pad * 2));
+				const oh = Math.max(1, Math.ceil(b.h + pad * 2));
+				const scratch = document.createElement("canvas");
+				scratch.width = Math.max(1, Math.round(ow * dpr));
+				scratch.height = Math.max(1, Math.round(oh * dpr));
+				const sctx = scratch.getContext("2d");
+				if (sctx) {
+					sctx.setTransform(dpr, 0, 0, dpr, -ox * dpr, -oy * dpr);
+					if (pts.length === 1) {
+						sctx.fillStyle = coverCss;
+						sctx.beginPath();
+						sctx.arc(pts[0][0], pts[0][1], half, 0, Math.PI * 2);
+						sctx.fill();
+					} else {
+						sctx.strokeStyle = coverCss;
+						sctx.lineWidth = width;
+						sctx.lineCap = "round";
+						sctx.lineJoin = "round";
+						traceFreehandStroke(sctx, pts);
+						sctx.stroke();
+					}
+					sctx.globalCompositeOperation = "source-atop";
+					drawTapePatternLocal(sctx, pattern, ox, oy, ox + ow, oy + oh, cssOpaque(tapePrintColor(cover)));
+					ctx.drawImage(scratch, ox, oy, ow, oh);
+				}
+			}
+		}
+		ctx.restore();
+		return;
+	}
+
+	const a = pts[0];
+	const b = pts.length >= 2 ? pts[pts.length - 1] : a;
+	const { ux, uy, len } = tapeAxes(a, b);
+	ctx.translate(a[0], a[1]);
+	ctx.rotate(Math.atan2(uy, ux));
+	if (item.mode === "rectangle") traceRoundedAxisBox(ctx, len, half);
+	else traceCapsulePath(ctx, len, half);
+	ctx.fillStyle = coverCss;
+	ctx.fill();
+	if (pattern !== "solid") {
+		ctx.save();
+		ctx.clip();
+		const minX = item.mode === "rectangle" ? -2 : -half - 2;
+		const maxX = item.mode === "rectangle" ? len + 2 : len + half + 2;
+		drawTapePatternLocal(ctx, pattern, minX, -half - 2, maxX, half + 2, cssOpaque(tapePrintColor(cover)));
+		ctx.restore();
+	}
+	ctx.restore();
+}
+
+// ── audio pill ──────────────────────────────────────────────────────────────
+
+function tracePillCapsule(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number): void {
+	const r = Math.min(w, h) / 2;
+	ctx.beginPath();
+	ctx.moveTo(x + r, y);
+	ctx.lineTo(x + w - r, y);
+	ctx.arc(x + w - r, y + r, r, -Math.PI / 2, Math.PI / 2, false);
+	ctx.lineTo(x + r, y + h);
+	ctx.arc(x + r, y + r, r, Math.PI / 2, (Math.PI * 3) / 2, false);
+	ctx.closePath();
+}
+
+function fitEllipsis(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+	if (!text || maxWidth <= 0) return "";
+	if (ctx.measureText(text).width <= maxWidth) return text;
+	const ellipsis = "…";
+	const ew = ctx.measureText(ellipsis).width;
+	if (ew > maxWidth) return "";
+	let lo = 0;
+	let hi = text.length;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >> 1;
+		if (ctx.measureText(text.slice(0, mid)).width + ew <= maxWidth) lo = mid;
+		else hi = mid - 1;
+	}
+	return lo === 0 ? "" : text.slice(0, lo).trimEnd() + ellipsis;
+}
+
+export function renderAudio(
+	ctx: CanvasRenderingContext2D,
+	item: AudioItem,
+	paperColor: Rgba,
+	playback?: { playing: boolean; playheadMs: number } | null,
+): void {
+	const [x, y, w, h] = item.rect;
+	if (w <= 0 || h <= 0) return;
+	const L = AUDIO_PILL_LAYOUT;
+	const look = audioLookForPaper(paperColor);
+	const active = Boolean(playback);
+	const playing = Boolean(playback?.playing);
+	const durationMs = typeof item.duration_ms === "number" && item.duration_ms > 0 ? item.duration_ms : 0;
+	const playheadMs = active ? Math.max(0, playback!.playheadMs) : 0;
+
+	ctx.save();
+	// Pill body
+	tracePillCapsule(ctx, x, y, w, h);
+	ctx.fillStyle = cssOpaque(look.body);
+	ctx.fill();
+	ctx.strokeStyle = rgbaCss([look.disc[0], look.disc[1], look.disc[2], 70]);
+	ctx.lineWidth = Math.max(1, h * 0.02);
+	ctx.stroke();
+
+	// Play / pause disc
+	const discR = (L.DISC * h) / 2;
+	const discCx = x + L.PAD_LEFT * h + discR;
+	const discCy = y + h / 2;
+	ctx.fillStyle = cssOpaque(look.disc);
+	ctx.beginPath();
+	ctx.arc(discCx, discCy, discR, 0, Math.PI * 2);
+	ctx.fill();
+
+	// Glyph
+	ctx.fillStyle = cssOpaque(look.glyph);
+	if (playing) {
+		const bw = 0.22 * discR;
+		const bh = 0.78 * discR;
+		const gap = 0.22 * discR;
+		ctx.fillRect(discCx - gap / 2 - bw, discCy - bh / 2, bw, bh);
+		ctx.fillRect(discCx + gap / 2, discCy - bh / 2, bw, bh);
+	} else {
+		ctx.beginPath();
+		ctx.moveTo(discCx - 0.3 * discR, discCy - 0.45 * discR);
+		ctx.lineTo(discCx + 0.5 * discR, discCy);
+		ctx.lineTo(discCx - 0.3 * discR, discCy + 0.45 * discR);
+		ctx.closePath();
+		ctx.fill();
+	}
+
+	// Text row
+	const x0 = x + (L.PAD_LEFT + L.DISC + L.DISC_GAP) * h;
+	const x1 = x + w - L.PAD_RIGHT * h;
+	const rowTop = y + L.ROW_TOP * h;
+	const namePx = Math.max(6, L.NAME_LINE * h);
+	const timePx = Math.max(5, L.TIME_LINE * h);
+	const timeStr = formatAudioTime(active ? playheadMs : durationMs, durationMs >= 3_600_000);
+
+	ctx.textBaseline = "top";
+	ctx.font = `500 ${timePx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+	const timeW = ctx.measureText(timeStr).width;
+	ctx.fillStyle = cssOpaque(active ? look.timeActive : look.time);
+	ctx.fillText(timeStr, Math.max(x0, x1 - timeW), rowTop + (namePx - timePx) * 0.5);
+
+	ctx.font = `600 ${namePx}px system-ui, -apple-system, sans-serif`;
+	const shownName = fitEllipsis(ctx, item.name || "Audio", x1 - timeW - L.NAME_TIME_GAP * h - x0);
+	if (shownName) {
+		ctx.fillStyle = cssOpaque(look.name);
+		ctx.fillText(shownName, x0, rowTop);
+	}
+
+	// Waveform bars
+	if (x1 > x0) {
+		const bw = Math.max(1, L.BAR_W * h);
+		const gap = L.BAR_GAP * h;
+		const step = bw + gap;
+		const n = Math.max(1, Math.floor((x1 - x0 + gap) / step));
+		const waveY = y + L.WAVE_Y * h;
+		const peaks = decodeBase64Peaks(item.peaks);
+		const pending = peaks.length === 0;
+		const played = !active || durationMs <= 0 ? 0 : Math.min(n, Math.max(0, Math.floor((n * playheadMs) / durationMs)));
+		const barCss = cssOpaque(look.bar);
+		const playedCss = cssOpaque(look.barPlayed);
+		const pendingCss = cssOpaque(look.barPending);
+		for (let i = 0; i < n; i++) {
+			const level = pending ? 0 : audioPeakAt(peaks, i, n) / 255;
+			const bh = Math.max(L.BAR_MIN, level * L.WAVE_H) * h;
+			const bx = x0 + i * step;
+			const by = waveY - bh / 2;
+			ctx.fillStyle = pending ? pendingCss : i < played ? playedCss : barCss;
+			tracePillCapsule(ctx, bx, by, bw, bh);
+			ctx.fill();
+		}
+	}
+
 	ctx.restore();
 }
 

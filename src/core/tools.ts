@@ -1,12 +1,14 @@
 import { roundStrokeSamples } from "./edits.ts";
-import type { Point, Rgba, ShapeItem, StrokeConfig, StrokeItem, TextAlign, TextItem } from "./manifestTypes.ts";
+import type { Point, Rgba, ShapeItem, StrokeConfig, StrokeItem, TapeItem, TapeMode, TapePattern, TextAlign, TextItem } from "./manifestTypes.ts";
+import { buildTapeFromDrag, TAPE_DEFAULT_WIDTH, tapeCoverColor } from "./tapeAudio.ts";
 
 // Tool state, color palettes matching InkPalette.kt, and item factories.
 // Zero DOM dependencies.
 
-export type EditorTool = "hand" | "select" | "pen" | "highlighter" | "eraser" | "shape" | "text";
+export type EditorTool = "hand" | "select" | "pen" | "highlighter" | "eraser" | "shape" | "text" | "tape";
+export type SelectMode = "marquee" | "lasso";
 export type EraseMode = "stroke" | "area";
-export type PenTip = "pen" | "calligraphy" | "taper" | "dashed";
+export type PenTip = "pen" | "calligraphy" | "taper" | "dashed" | "speed";
 export type ShapeKindOption = "line" | "arrow" | "rectangle" | "ellipse" | "triangle" | "axes" | "numberline";
 export type FontFaceOption = "sans" | "serif" | "mono" | "hand";
 
@@ -62,10 +64,14 @@ export const HIGHLIGHTER_DEFAULT_COLOR: Rgba = [255, 213, 79, 255];
 
 export interface ToolState {
 	activeTool: EditorTool;
+	selectMode: SelectMode;
 	penTip: PenTip;
 	penColor: Rgba;
 	penWidth: number;
 	penNeon: boolean;
+	speedStrength: number;
+	speedSmoothing: number;
+	speedTop: number;
 	highlighterColor: Rgba;
 	highlighterWidth: number;
 	highlighterAlpha: number;
@@ -88,15 +94,23 @@ export interface ToolState {
 	textStrike: boolean;
 	textAlign: TextAlign;
 	textMath: boolean;
+	tapeMode: TapeMode;
+	tapePattern: TapePattern;
+	tapeColor: Rgba;
+	tapeWidth: number;
 }
 
 export function createDefaultToolState(): ToolState {
 	return {
 		activeTool: "hand",
+		selectMode: "marquee",
 		penTip: "pen",
 		penColor: [26, 23, 38, 255],
 		penWidth: 3,
 		penNeon: false,
+		speedStrength: 0.8,
+		speedSmoothing: 0.25,
+		speedTop: 0.6,
 		highlighterColor: [...HIGHLIGHTER_DEFAULT_COLOR],
 		highlighterWidth: 18,
 		highlighterAlpha: 0.4,
@@ -119,6 +133,10 @@ export function createDefaultToolState(): ToolState {
 		textStrike: false,
 		textAlign: "left",
 		textMath: false,
+		tapeMode: "straight",
+		tapePattern: "solid",
+		tapeColor: [255, 194, 71, 255],
+		tapeWidth: TAPE_DEFAULT_WIDTH,
 	};
 }
 
@@ -133,10 +151,11 @@ export function smoothScaleFor(zoom: number): number {
 export function createStrokeItem(
 	state: ToolState,
 	samples: number[][],
-	opts: { zoom: number; isStylus: boolean; roundSamples?: boolean },
+	opts: { zoom: number; isStylus: boolean; roundSamples?: boolean; speedScale?: number },
 ): StrokeItem {
 	const smoothScale = smoothScaleFor(opts.zoom);
-	const outSamples = opts.roundSamples ? roundStrokeSamples(samples, false) : samples;
+	const isSpeed = state.activeTool !== "highlighter" && state.penTip === "speed";
+	const outSamples = opts.roundSamples ? roundStrokeSamples(samples, isSpeed) : samples;
 
 	if (state.activeTool === "highlighter") {
 		const config: StrokeConfig = {
@@ -180,6 +199,11 @@ export function createStrokeItem(
 		config.dash_length = 10;
 		config.dash_gap = 8;
 	}
+	if (tip === "speed") {
+		config.speed_strength = state.speedStrength;
+		config.speed_smoothing = state.speedSmoothing;
+		config.speed_top = state.speedTop;
+	}
 	if (state.penNeon) {
 		config.neon = true;
 		config.neon_strength = 0.6;
@@ -191,8 +215,35 @@ export function createStrokeItem(
 		config,
 		samples: outSamples,
 	};
+	if (tip === "speed") {
+		const rawScale = opts.speedScale ?? opts.zoom ?? 1;
+		if (typeof rawScale === "number" && Number.isFinite(rawScale) && rawScale > 0) {
+			item.speed_scale = Math.round(rawScale * 10000) / 10000;
+		}
+	}
 	if (smoothScale !== 1) {
 		item.smooth_scale = Math.round(smoothScale * 10000) / 10000;
+	}
+	return item;
+}
+
+export function createTapeItem(
+	state: ToolState,
+	start: Point,
+	end: Point,
+	path: Point[],
+	snapShift = false,
+): TapeItem {
+	const geom = buildTapeFromDrag(state.tapeMode, start, end, path, state.tapeWidth, snapShift);
+	const item: TapeItem = {
+		kind: "tape",
+		mode: state.tapeMode,
+		points: geom.points,
+		width: geom.width,
+		rgba: tapeCoverColor(state.tapeColor),
+	};
+	if (state.tapePattern !== "solid") {
+		item.pattern = state.tapePattern;
 	}
 	return item;
 }

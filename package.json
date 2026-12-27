@@ -52,6 +52,13 @@
         "priority": "default"
       }
     ],
+    "commands": [
+      {
+        "command": "xnotes.newNote",
+        "title": "New Blank Note",
+        "category": "xnotes"
+      }
+    ],
     "configuration": {
       "title": "xnotes Viewer",
       "properties": {
