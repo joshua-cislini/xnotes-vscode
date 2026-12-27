@@ -711,6 +711,273 @@ try {
 	}
 	console.log("   OK");
 
+	// 11. Test hitTest.ts area eraser (eraseStrokeByCircle)
+	console.log("11. Testing hitTest.ts eraseStrokeByCircle()...");
+	const { eraseStrokeByCircle } = await bundleAndImport("src/core/hitTest.ts", "hitTest-m2.mjs");
+	const longStroke = {
+		kind: "stroke",
+		tool: "pen",
+		config: { base_width: 4, pressure_enabled: false, pressure_min_factor: 1, direction_strength: 0 },
+		samples: [
+			[0, 0, 1],
+			[100, 0, 1],
+		],
+	};
+	// Miss
+	assert.equal(eraseStrokeByCircle(longStroke, 50, 40, 10), null, "miss must return null");
+	// Locked
+	assert.equal(eraseStrokeByCircle({ ...longStroke, locked: true }, 50, 0, 10), null, "locked must return null");
+	// Full erase
+	const fullErase = eraseStrokeByCircle(longStroke, 50, 0, 60);
+	assert.ok(Array.isArray(fullErase) && fullErase.length === 0, "full erase must return []");
+	// End trim -> 1 fragment
+	const endTrim = eraseStrokeByCircle(longStroke, 100, 0, 20);
+	assert.ok(Array.isArray(endTrim) && endTrim.length === 1, "end trim must return 1 fragment");
+	assert.ok(endTrim[0].samples[endTrim[0].samples.length - 1][0] <= 80.01, "trimmed end should stop at circle boundary");
+	// Mid-stroke split -> 2 fragments
+	const split = eraseStrokeByCircle(longStroke, 50, 0, 10);
+	assert.ok(Array.isArray(split) && split.length === 2, "mid-stroke cut must return 2 fragments");
+	assert.ok(split[0].samples[split[0].samples.length - 1][0] <= 40.01);
+	assert.ok(split[1].samples[0][0] >= 60 - 0.01);
+	// Respects cuts
+	const cutOnly = { ...longStroke, cuts: [[30, 0, 1, 0]] }; // keeps x <= 30 + 2
+	assert.equal(eraseStrokeByCircle(cutOnly, 70, 0, 10), null, "circle wholly past cut edge must return null");
+	console.log("   OK");
+
+	// 12. Test geometry.ts bounds, hit-testing, marquee, translate, scale, recolor
+	console.log("12. Testing geometry.ts...");
+	const {
+		itemBounds,
+		unionBounds,
+		pointInItem,
+		findTopmostItemAt,
+		itemIntersectsRect,
+		translateItem,
+		scaleItem,
+		recolorItem,
+	} = await bundleAndImport("src/core/geometry.ts", "geometry.mjs");
+	const gStroke = {
+		kind: "stroke",
+		tool: "pen",
+		config: { base_width: 4, pressure_enabled: false, pressure_min_factor: 1, direction_strength: 0, rgba: [0, 0, 0, 255] },
+		samples: [[10, 10, 1], [50, 30, 1]],
+	};
+	const gShape = {
+		kind: "shape",
+		shape: "rectangle",
+		start: [100, 100],
+		end: [200, 160],
+		stroke_rgba: [0, 0, 0, 255],
+		stroke_width: 2,
+		fill_rgba: null,
+	};
+	const gText = {
+		kind: "text",
+		pos: [20, 200],
+		width: 200,
+		text: "Hello world",
+		rgba: [0, 0, 0, 255],
+		point_size: 14,
+	};
+	const gImage = {
+		kind: "image",
+		asset: "assets/image-000.png",
+		rect: [300, 50, 80, 60],
+		src_w: 800,
+		src_h: 600,
+		angle: 0,
+	};
+	const gTable = {
+		kind: "table",
+		rect: [10, 300, 120, 80],
+		cols: [0.5, 0.5],
+		rows: [0.5, 0.5],
+		stroke_rgba: [0, 0, 0, 255],
+		stroke_width: 1,
+	};
+	const gFill = {
+		kind: "fill",
+		rect: [200, 300, 50, 50],
+		path: "M0 0L1 0L1 1L0 1Z",
+		fill_rgba: [255, 0, 0, 128],
+	};
+	const gItems = [gStroke, gShape, gText, gImage, gTable, gFill];
+	for (const it of gItems) {
+		const b = itemBounds(it);
+		assert.ok(b && b.w > 0 && b.h > 0, `itemBounds failed for ${it.kind}`);
+	}
+	const u = unionBounds(gItems, [0, 1]);
+	assert.ok(u && u.x <= 10 && u.y <= 10 && u.x + u.w >= 200 && u.y + u.h >= 160);
+	assert.equal(pointInItem(gStroke, 30, 20, 6), true);
+	assert.equal(pointInItem(gShape, 150, 130, 2), true);
+	assert.equal(pointInItem(gText, 40, 210, 2), true);
+	assert.equal(findTopmostItemAt(gItems, 150, 130, 2), 1);
+	assert.equal(findTopmostItemAt([{ ...gShape, locked: true }], 150, 130, 2), -1);
+	assert.equal(itemIntersectsRect(gStroke, { x: 25, y: 15, w: 10, h: 10 }), true);
+	assert.equal(itemIntersectsRect(gStroke, { x: 200, y: 200, w: 20, h: 20 }), false);
+
+	const movedShape = translateItem(gShape, 15, -10);
+	assert.deepEqual(movedShape.start, [115, 90]);
+	assert.deepEqual(movedShape.end, [215, 150]);
+
+	const textBounds = itemBounds(gText);
+	const horizText = scaleItem(gText, textBounds, { ...textBounds, w: textBounds.w * 1.5 });
+	assert.equal(horizText.point_size, 14, "horizontal-only resize must preserve text point_size");
+	const diagText = scaleItem(gText, textBounds, { x: textBounds.x, y: textBounds.y, w: textBounds.w * 2, h: textBounds.h * 2 });
+	assert.equal(diagText.point_size, 28, "diagonal resize must scale text point_size");
+
+	const red = [255, 0, 0, 255];
+	assert.deepEqual(recolorItem(gStroke, red).config.rgba, red);
+	assert.deepEqual(recolorItem(gShape, red).stroke_rgba, red);
+	assert.deepEqual(recolorItem(gText, red).rgba, red);
+	assert.deepEqual(recolorItem(gTable, red).stroke_rgba, red);
+	assert.deepEqual(recolorItem(gFill, red).fill_rgba, red);
+	assert.equal(recolorItem(gImage, red), null);
+	console.log("   OK");
+
+	// 13. Test Milestone 2 edits.ts, tools.ts, and archive.ts helpers
+	console.log("13. Testing Milestone 2 edits, tools, and archive helpers...");
+	const { nextImageAssetName } = await bundleAndImport("src/core/archive.ts", "archive-m2.mjs");
+	const { createShapeItem, createTextItem } = await bundleAndImport("src/core/tools.ts", "tools-m2.mjs");
+	assert.equal(nextImageAssetName(richManifest, ["assets/image-000.png"], "png"), "assets/image-001.png");
+	assert.equal(nextImageAssetName(richManifest, ["assets/image-000.png", "assets/image-001.jpg"], "jpeg"), "assets/image-002.jpg");
+
+	const m2State = createDefaultToolState();
+	m2State.shapeKind = "rectangle";
+	m2State.shapeFillEnabled = true;
+	const sq = createShapeItem(m2State, [10, 10], [110, 50], true);
+	assert.equal(sq.end[0] - sq.start[0], sq.end[1] - sq.start[1], "Shift must constrain rectangle to square");
+	assert.ok(Array.isArray(sq.fill_rgba), "Closed filled shape should set fill_rgba");
+	m2State.shapeKind = "line";
+	const ln = createShapeItem(m2State, [0, 0], [100, 10], true);
+	assert.equal(ln.fill_rgba, null, "Open shape must not set fill_rgba");
+	assert.equal(ln.end[1], 0, "Shift should snap near-horizontal line to 0 degrees");
+
+	m2State.textMath = true;
+	m2State.textBold = true;
+	const tx = createTextItem(m2State, [30, 40], "x^2 + y^2 = r^2", 220);
+	assert.equal(tx.math, true);
+	assert.equal(tx.bold, true);
+	assert.equal(tx.width, 220);
+
+	const m2Doc = { format: "xnote", version: 1, pages: [{ width: 800, height: 1000, pdf_page: null, items: [gStroke] }] };
+	const addIt = { type: "addItems", pageIndex: 0, items: [{ index: 1, item: sq }], label: "Add shape" };
+	applyEdit(m2Doc, addIt);
+	assert.equal(m2Doc.pages[0].items.length, 2);
+	revertEdit(m2Doc, addIt);
+	assert.equal(m2Doc.pages[0].items.length, 1);
+
+	const repIt = {
+		type: "replaceItems",
+		pageIndex: 0,
+		prev: [{ index: 0, item: gStroke }],
+		next: [{ index: 0, item: translateItem(gStroke, 10, 10) }],
+	};
+	applyEdit(m2Doc, repIt);
+	assert.equal(m2Doc.pages[0].items[0].samples[0][0], 20);
+	revertEdit(m2Doc, repIt);
+	assert.equal(m2Doc.pages[0].items[0].samples[0][0], 10);
+
+	const repPage = {
+		type: "replacePageItems",
+		pageIndex: 0,
+		prevItems: [gStroke],
+		nextItems: [sq, tx],
+	};
+	applyEdit(m2Doc, repPage);
+	assert.equal(m2Doc.pages[0].items.length, 2);
+	revertEdit(m2Doc, repPage);
+	assert.equal(m2Doc.pages[0].items.length, 1);
+	console.log("   OK");
+
+	// 14. Test XNoteEditorProvider Milestone 2 asset syncing lifecycle
+	console.log("14. Testing XNoteEditorProvider Milestone 2 asset sync...");
+	fsStore.set(noteUri.toString(), origZip);
+	let providerM2 = null;
+	const m2Vscode = {
+		...lifecycleVscode,
+		window: {
+			...lifecycleVscode.window,
+			registerCustomEditorProvider(_vt, provider) {
+				providerM2 = provider;
+				return { dispose() {} };
+			},
+		},
+	};
+	const origLoad3 = Module._load;
+	Module._load = function (request, parent, isMain) {
+		if (request === "vscode") return m2Vscode;
+		return origLoad3.call(this, request, parent, isMain);
+	};
+	try {
+		const extPath = path.join(root, "dist/extension.js");
+		const require = Module.createRequire(import.meta.url);
+		delete require.cache[require.resolve(extPath)];
+		const ext = require(extPath);
+		ext.activate({
+			extensionUri: { fsPath: root, path: root.replace(/\\/g, "/") },
+			subscriptions: [],
+		});
+		const events = [];
+		providerM2.onDidChangeCustomDocument((ev) => events.push(ev));
+		const doc2 = await providerM2.openCustomDocument(noteUri, { backupId: undefined }, { isCancellationRequested: false });
+		let onMsg = null;
+		let onDisp = null;
+		providerM2.resolveCustomEditor(doc2, {
+			webview: {
+				cspSource: "vscode-resource:",
+				options: {},
+				html: "",
+				asWebviewUri: (u) => u,
+				postMessage: async () => true,
+				onDidReceiveMessage: (cb) => {
+					onMsg = cb;
+					return { dispose() {} };
+				},
+			},
+			onDidDispose: (cb) => {
+				onDisp = cb;
+			},
+		});
+		const imgB64 = Buffer.from(png1x1).toString("base64");
+		const insertImgEdit = {
+			type: "addItems",
+			pageIndex: 0,
+			items: [
+				{
+					index: doc2.archive.manifest.pages[0].items.length,
+					item: { kind: "image", asset: "assets/image-001.png", rect: [10, 10, 50, 50], src_w: 1, src_h: 1, angle: 0 },
+				},
+			],
+			addedAssets: { "assets/image-001.png": imgB64 },
+			label: "Insert image",
+		};
+		onMsg({ type: "edit", edit: insertImgEdit });
+		assert.equal(events.length, 1);
+		assert.equal(events[0].label, "Insert image");
+		assert.ok(doc2.archive.entries.has("assets/image-001.png"), "Inserted image asset must be stored in archive");
+
+		// Undo removes unreferenced asset
+		events[0].undo();
+		assert.ok(!doc2.archive.entries.has("assets/image-001.png"), "Undo should prune unreferenced inserted image");
+
+		// Redo restores asset
+		events[0].redo();
+		assert.ok(doc2.archive.entries.has("assets/image-001.png"), "Redo should restore inserted image");
+
+		// Save verifies STORED asset entry in output ZIP
+		await providerM2.saveCustomDocument(doc2, { isCancellationRequested: false });
+		const savedBytes = fsStore.get(noteUri.toString());
+		const savedHeaders = readZipLocalHeaders(savedBytes);
+		const imgHdr = savedHeaders.find((h) => h.name === "assets/image-001.png");
+		assert.ok(imgHdr && imgHdr.method === 0, "assets/image-001.png must be STORED (method 0)");
+
+		onDisp?.();
+	} finally {
+		Module._load = origLoad3;
+	}
+	console.log("   OK");
+
 	console.log("\nAll smoke tests passed!");
 } finally {
 	fs.rmSync(tmpDir, { recursive: true, force: true });

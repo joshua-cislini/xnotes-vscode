@@ -6,6 +6,27 @@ import type { Item, Manifest, Page, StrokeItem } from "./manifestTypes.ts";
 export type XNoteEdit =
 	| { type: "addStroke"; pageIndex: number; itemIndex: number; stroke: StrokeItem }
 	| { type: "removeItems"; pageIndex: number; removed: Array<{ index: number; item: Item }> }
+	| {
+			type: "addItems";
+			pageIndex: number;
+			items: Array<{ index: number; item: Item }>;
+			addedAssets?: Record<string, string>;
+			label?: string;
+	  }
+	| {
+			type: "replaceItems";
+			pageIndex: number;
+			prev: Array<{ index: number; item: Item }>;
+			next: Array<{ index: number; item: Item }>;
+			label?: string;
+	  }
+	| {
+			type: "replacePageItems";
+			pageIndex: number;
+			prevItems: Item[];
+			nextItems: Item[];
+			label?: string;
+	  }
 	| { type: "addPage"; pageIndex: number; page: Page; prevBookmarks?: unknown[]; nextBookmarks?: unknown[] }
 	| { type: "deletePage"; pageIndex: number; page: Page; prevBookmarks?: unknown[]; nextBookmarks?: unknown[] };
 
@@ -31,6 +52,32 @@ export function applyEdit(manifest: Manifest, edit: XNoteEdit): void {
 					page.items.splice(entry.index, 1);
 				}
 			}
+			break;
+		}
+		case "addItems": {
+			const page = manifest.pages[edit.pageIndex];
+			if (!page) return;
+			const asc = [...edit.items].sort((a, b) => a.index - b.index);
+			for (const entry of asc) {
+				const idx = Math.min(Math.max(0, entry.index), page.items.length);
+				page.items.splice(idx, 0, cloneValue(entry.item));
+			}
+			break;
+		}
+		case "replaceItems": {
+			const page = manifest.pages[edit.pageIndex];
+			if (!page) return;
+			for (const entry of edit.next) {
+				if (entry.index >= 0 && entry.index < page.items.length) {
+					page.items[entry.index] = cloneValue(entry.item);
+				}
+			}
+			break;
+		}
+		case "replacePageItems": {
+			const page = manifest.pages[edit.pageIndex];
+			if (!page) return;
+			page.items = cloneValue(edit.nextItems);
 			break;
 		}
 		case "addPage": {
@@ -72,6 +119,33 @@ export function revertEdit(manifest: Manifest, edit: XNoteEdit): void {
 				const idx = Math.min(Math.max(0, entry.index), page.items.length);
 				page.items.splice(idx, 0, cloneValue(entry.item));
 			}
+			break;
+		}
+		case "addItems": {
+			const page = manifest.pages[edit.pageIndex];
+			if (!page) return;
+			const desc = [...edit.items].sort((a, b) => b.index - a.index);
+			for (const entry of desc) {
+				if (entry.index >= 0 && entry.index < page.items.length) {
+					page.items.splice(entry.index, 1);
+				}
+			}
+			break;
+		}
+		case "replaceItems": {
+			const page = manifest.pages[edit.pageIndex];
+			if (!page) return;
+			for (const entry of edit.prev) {
+				if (entry.index >= 0 && entry.index < page.items.length) {
+					page.items[entry.index] = cloneValue(entry.item);
+				}
+			}
+			break;
+		}
+		case "replacePageItems": {
+			const page = manifest.pages[edit.pageIndex];
+			if (!page) return;
+			page.items = cloneValue(edit.prevItems);
 			break;
 		}
 		case "addPage": {
@@ -164,6 +238,12 @@ export function editLabel(edit: XNoteEdit): string {
 			return "Draw stroke";
 		case "removeItems":
 			return "Erase ink";
+		case "addItems":
+			return edit.label ?? "Add item";
+		case "replaceItems":
+			return edit.label ?? "Update items";
+		case "replacePageItems":
+			return edit.label ?? "Edit ink";
 		case "addPage":
 			return "Add page";
 		case "deletePage":

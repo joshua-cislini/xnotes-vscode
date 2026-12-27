@@ -19,6 +19,12 @@ The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, an
   - **Add / Delete blank pages** with automatic bookmark index shifting
   - Native VS Code **Save**, **Save As**, **Revert**, **Undo/Redo**, and **Hot Exit Backup**
   - Lossless `.xnote` round-tripping compatible with `xnotes-android` and `Sponka`: unknown manifest/page/item fields, `flow.xml`, `markups.xfdf`, `templates/*.xtemplate`, audio, and `assets/source.pdf` are preserved verbatim (`assets/*` stored uncompressed before deflated `flow.xml` and `manifest.json`)
+- **Editing (Milestone 2)**:
+  - **Partial / Area Eraser**: cuts strokes cleanly at the eraser circle boundary (both dense stylus strokes and sparse 2-point lines)
+  - **Select / Transform**: click or marquee box selection, `Shift+click` multi-select, drag to move, 6 resize handles (`Shift` locks aspect ratio), recolor, duplicate, delete, arrow-key nudge
+  - **Shapes**: `Line`, `Arrow`, `Rectangle`, `Ellipse`, `Triangle`, `Axes`, `Number line` with dashed, neon, fill, and `Shift` angle/square snapping
+  - **Text & LaTeX Boxes**: inline editor with live KaTeX preview, font family (`Sans`/`Serif`/`Mono`/`Hand`), bold/italic/underline/strike, alignment, and double-click to edit existing boxes
+  - **Image Insert & Paste**: toolbar file picker or `Ctrl/Cmd+V` clipboard paste with automatic `assets/image-NNN.<ext>` allocation and full Undo/Redo asset syncing
 - Pressure-, speed-, direction-, and taper-shaped strokes (`pen`, `dashed`, `calligraphy`, `speed`, `taper`, `highlighter`, neon) and Insert-space cuts
 - Shapes (lines, arrows, rectangles, ellipses, triangles, polygons, polylines, curves, functions, splines, coordinate axes, number lines)
 - Embedded images (with rotation, flip, orientation, and cropped parts) and filled vector regions
@@ -33,9 +39,13 @@ The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, an
 | Action | Shortcut / Gesture |
 | --- | --- |
 | Hand / Pan tool | `V` or `1`, or hold `Space` while drawing |
-| Pen tool | `P` or `2` |
-| Highlighter tool | `H` or `3` |
-| Eraser tool | `E` or `4` (or stylus tail eraser) |
+| Select / Transform tool | `A` or `2` (`Shift` multi-select / aspect lock, Arrows nudge, `Ctrl/Cmd+D` duplicate, `Delete` remove) |
+| Pen tool | `P` or `3` |
+| Highlighter tool | `H` or `4` |
+| Eraser tool (whole / area) | `E` or `5` (or stylus tail eraser) |
+| Shape tool | `S` or `6` (hold `Shift` to snap angle / square) |
+| Text / LaTeX tool | `T` or `7` (double-click text box to edit, `Ctrl/Cmd+Enter` commit, `Esc` cancel) |
+| Paste image | `Ctrl`/`Cmd` + `V` (or toolbar Insert Image button) |
 | Undo / Redo | `Ctrl`/`Cmd` + `Z` / `Ctrl`/`Cmd` + `Shift` + `Z` (or `Y`) |
 | Save | `Ctrl`/`Cmd` + `S` (native VS Code Save) |
 | Zoom in | `+` button, `Ctrl`/`Cmd` + `=` / `+`, or `Ctrl` + scroll / pinch |

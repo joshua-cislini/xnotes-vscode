@@ -3,10 +3,13 @@
  * authored by Erik Vaněk under the Apache License, Version 2.0.
  * Modifications for VS Code: standalone Webview editor using bundled pdfjs-dist
  * with a Blob-URL worker, ResizeObserver auto-fit, accessible editing toolbar,
- * live wet-ink canvas overlay, whole-stroke eraser, page management, and keyboard shortcuts.
+ * wet-ink overlay, whole-stroke & area eraser, shapes, text/LaTeX inline editor,
+ * selection/transform overlay, image insertion/paste, page management, and keyboard shortcuts.
  */
 
+import katex from "katex";
 import * as pdfjsLib from "pdfjs-dist";
+import { nextImageAssetName } from "../core/archive.ts";
 import {
 	applyEdit,
 	createBlankPage,
@@ -17,19 +20,33 @@ import {
 } from "../core/edits.ts";
 import { flowMath, isEmptyFlow } from "../core/flow.ts";
 import { layoutFlow, type PageFlow } from "../core/flowLayout.ts";
-import { findHitStrokeIndices } from "../core/hitTest.ts";
-import type { Item, Manifest, Rgba, StrokeItem } from "../core/manifestTypes.ts";
+import {
+	findTopmostItemAt,
+	itemIntersectsRect,
+	recolorItem,
+	scaleItem,
+	translateItem,
+	unionBounds,
+	type Bounds,
+} from "../core/geometry.ts";
+import { eraseStrokeByCircle, findHitStrokeIndices } from "../core/hitTest.ts";
+import type { ImageItem, Item, Manifest, Rgba, ShapeItem, StrokeItem, TextAlign, TextItem } from "../core/manifestTypes.ts";
 import { MathSetter } from "../core/math.ts";
 import { parseXNote, parseXNoteFromParts } from "../core/parser.ts";
-import { clearImageCache, renderPage, renderStroke, type PdfSource } from "../core/renderer.ts";
+import { clearImageCache, renderPage, renderShape, renderStroke, type PdfSource } from "../core/renderer.ts";
 import { TextMeasurer } from "../core/text.ts";
 import {
 	createDefaultToolState,
+	createShapeItem,
 	createStrokeItem,
+	createTextItem,
 	INK_PALETTE_DARK,
 	INK_PALETTE_LIGHT,
 	type EditorTool,
+	type EraseMode,
+	type FontFaceOption,
 	type PenTip,
+	type ShapeKindOption,
 	type ToolState,
 } from "../core/tools.ts";
 import type { XNoteDocument } from "../core/types.ts";
@@ -40,8 +57,11 @@ const ZOOM_STEP = 1.25;
 const SOURCE_PDF = "assets/source.pdf";
 const DEFAULT_DPI = 150;
 const MIN_SAMPLE_DIST_PX = 0.5;
+const PT_TO_PX = DEFAULT_DPI / 72;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+
+type HandleDir = "nw" | "ne" | "sw" | "se" | "w" | "e";
 
 interface PdfDocument extends PdfSource {
 	destroy(): Promise<void>;
@@ -52,6 +72,31 @@ interface PageRef {
 	canvas: HTMLCanvasElement;
 	wetCanvas: HTMLCanvasElement;
 	mathLayer: HTMLElement;
+}
+
+interface SelectionState {
+	pageIndex: number;
+	indices: Set<number>;
+}
+
+interface ActiveTextEdit {
+	pageIndex: number;
+	itemIndex: number | null; // null when creating a new text box
+	origItem: TextItem | null;
+	pos: [number, number];
+	width: number;
+	rgba: Rgba;
+	sizePt: number;
+	fontFace: FontFaceOption;
+	bold: boolean;
+	italic: boolean;
+	underline: boolean;
+	strike: boolean;
+	align: TextAlign;
+	math: boolean;
+	wrapEl: HTMLElement;
+	textarea: HTMLTextAreaElement;
+	previewEl: HTMLElement;
 }
 
 interface ActiveStrokeGesture {
@@ -74,6 +119,55 @@ interface ActiveEraseGesture {
 	tempFromTail: boolean;
 }
 
+interface ActiveAreaEraseGesture {
+	mode: "areaErase";
+	pointerId: number;
+	pageIndex: number;
+	prevItems: Item[];
+	workingItems: Item[];
+	dirty: boolean;
+	tempFromTail: boolean;
+	renderRaf: number | null;
+}
+
+interface ActiveShapeGesture {
+	mode: "shape";
+	pointerId: number;
+	pageIndex: number;
+	startX: number;
+	startY: number;
+	curX: number;
+	curY: number;
+	shift: boolean;
+	rafId: number | null;
+}
+
+interface ActiveMarqueeGesture {
+	mode: "marquee";
+	pointerId: number;
+	pageIndex: number;
+	startX: number;
+	startY: number;
+	curX: number;
+	curY: number;
+	additive: boolean;
+	el: HTMLElement;
+}
+
+interface ActiveTransformGesture {
+	mode: "move" | "resize";
+	pointerId: number;
+	pageIndex: number;
+	handle?: HandleDir;
+	startX: number;
+	startY: number;
+	origBounds: Bounds;
+	curBounds: Bounds;
+	origItems: Array<{ index: number; item: Item }>;
+	lastItems: Array<{ index: number; item: Item }>;
+	rafId: number | null;
+}
+
 interface ActivePanGesture {
 	mode: "pan";
 	pointerId: number;
@@ -83,7 +177,14 @@ interface ActivePanGesture {
 	startScrollTop: number;
 }
 
-type ActiveGesture = ActiveStrokeGesture | ActiveEraseGesture | ActivePanGesture;
+type ActiveGesture =
+	| ActiveStrokeGesture
+	| ActiveEraseGesture
+	| ActiveAreaEraseGesture
+	| ActiveShapeGesture
+	| ActiveMarqueeGesture
+	| ActiveTransformGesture
+	| ActivePanGesture;
 
 export interface XNoteViewerOptions {
 	pdfWorkerUri: string;
@@ -99,11 +200,11 @@ function rgbaToHex(c: Rgba): string {
 	return `#${h(c[0])}${h(c[1])}${h(c[2])}`;
 }
 
-function hexToRgba(hex: string): Rgba | null {
+function hexToRgba(hex: string, alpha = 255): Rgba | null {
 	const m = /^#([0-9a-fA-F]{6})$/.exec(hex.trim());
 	if (!m) return null;
 	const v = parseInt(m[1], 16);
-	return [(v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff, 255];
+	return [(v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff, alpha];
 }
 
 function rgbaToCss(c: Rgba): string {
@@ -114,7 +215,25 @@ function sameRgb(a: Rgba, b: Rgba): boolean {
 	return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 
-function makeIcon(pathD: string, extra?: (svg: SVGSVGElement) => void): SVGSVGElement {
+function bytesToBase64(bytes: Uint8Array): string {
+	let binary = "";
+	const chunk = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunk) {
+		binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+	}
+	return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+	const binary = atob(b64);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) {
+		bytes[i] = binary.charCodeAt(i);
+	}
+	return bytes;
+}
+
+function makeIcon(pathD: string): SVGSVGElement {
 	const svg = document.createElementNS(SVG_NS, "svg");
 	svg.setAttribute("viewBox", "0 0 24 24");
 	svg.setAttribute("width", "16");
@@ -128,16 +247,19 @@ function makeIcon(pathD: string, extra?: (svg: SVGSVGElement) => void): SVGSVGEl
 	const p = document.createElementNS(SVG_NS, "path");
 	p.setAttribute("d", pathD);
 	svg.appendChild(p);
-	extra?.(svg);
 	return svg;
 }
 
 const ICONS = {
 	hand: () =>
 		makeIcon("M18 11V6a2 2 0 0 0-4 0v4M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8l-1.5-1.5a2 2 0 0 0-2.8 2.8L7 21h9a4 4 0 0 0 4-4v-6a2 2 0 0 0-2-2z"),
+	select: () => makeIcon("M4 4l6 17 2.5-7.5L20 11 4 4z"),
 	pen: () => makeIcon("M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"),
 	highlighter: () => makeIcon("m9 11-6 6v3h9l3-3M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"),
 	eraser: () => makeIcon("m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21M22 21H7M5 11l9 9"),
+	shape: () => makeIcon("M3 3h8v8H3zM16 3l5 8H11zM14 17a4 4 0 1 0 8 0 4 4 0 1 0-8 0"),
+	text: () => makeIcon("M4 7V4h16v3M9 20h6M12 4v16"),
+	image: () => makeIcon("M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21"),
 	undo: () => makeIcon("M3 7v6h6M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"),
 	redo: () => makeIcon("M21 7v6h-6M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"),
 	addPage: () => makeIcon("M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M12 18v-6M9 15h6"),
@@ -157,6 +279,20 @@ function isDarkPageColor(color?: Rgba): boolean {
 	return lum < 0.5;
 }
 
+function imageExtFromMime(mime: string): string {
+	switch (mime.toLowerCase()) {
+		case "image/jpeg":
+		case "image/jpg":
+			return "jpg";
+		case "image/webp":
+			return "webp";
+		case "image/gif":
+			return "gif";
+		default:
+			return "png";
+	}
+}
+
 export class XNoteViewer {
 	private readonly root: HTMLElement;
 	private readonly options: XNoteViewerOptions;
@@ -167,6 +303,7 @@ export class XNoteViewer {
 	private readonly pageCountEl: HTMLElement;
 	private readonly statusEl: HTMLElement;
 	private readonly eraserCursor: HTMLElement;
+	private readonly fileInput: HTMLInputElement;
 	private readonly resizeObserver: ResizeObserver;
 
 	// Toolbar controls
@@ -189,10 +326,27 @@ export class XNoteViewer {
 	private readonly hlAlphaInput: HTMLInputElement;
 	private readonly hlAlphaLabel: HTMLElement;
 	private readonly hlInverseCheckbox: HTMLInputElement;
+	private readonly eraseModeSection: HTMLElement;
+	private readonly eraseModeButtons = new Map<EraseMode, HTMLButtonElement>();
+	private readonly shapeSection: HTMLElement;
+	private readonly shapeKindButtons = new Map<ShapeKindOption, HTMLButtonElement>();
+	private readonly shapeDashedCheckbox: HTMLInputElement;
+	private readonly shapeNeonCheckbox: HTMLInputElement;
+	private readonly shapeFillCheckbox: HTMLInputElement;
+	private readonly shapeFillPicker: HTMLInputElement;
+	private readonly textSection: HTMLElement;
+	private readonly textMathButtons = new Map<"text" | "math", HTMLButtonElement>();
+	private readonly textFontSelect: HTMLSelectElement;
+	private readonly textBoldBtn: HTMLButtonElement;
+	private readonly textItalicBtn: HTMLButtonElement;
+	private readonly textUnderlineBtn: HTMLButtonElement;
+	private readonly textStrikeBtn: HTMLButtonElement;
+	private readonly textAlignButtons = new Map<TextAlign, HTMLButtonElement>();
 	private readonly colorSection: HTMLElement;
 	private readonly paletteGrid: HTMLElement;
 	private readonly paletteToggleBtn: HTMLButtonElement;
 	private readonly colorPicker: HTMLInputElement;
+	private readonly sizeSection: HTMLElement;
 	private readonly sizeLabelTitle: HTMLElement;
 	private readonly sizeInput: HTMLInputElement;
 	private readonly sizeValueLabel: HTMLElement;
@@ -218,6 +372,11 @@ export class XNoteViewer {
 	private spacePanning = false;
 	private activeGesture: ActiveGesture | null = null;
 	private lastPointerPos: { clientX: number; clientY: number } | null = null;
+
+	// Selection & inline text editor overlays
+	private selection: SelectionState | null = null;
+	private selectionBoxEl: HTMLElement | null = null;
+	private activeTextEdit: ActiveTextEdit | null = null;
 
 	constructor(root: HTMLElement, options: XNoteViewerOptions) {
 		this.root = root;
@@ -261,11 +420,8 @@ export class XNoteViewer {
 		): HTMLButtonElement => {
 			const b = document.createElement("button");
 			b.type = "button";
-			if (typeof label === "string") {
-				b.textContent = label;
-			} else {
-				b.appendChild(label);
-			}
+			if (typeof label === "string") b.textContent = label;
+			else b.appendChild(label);
 			b.title = title;
 			b.setAttribute("aria-label", title);
 			b.className = extraCls ? `xnote-btn ${extraCls}` : "xnote-btn";
@@ -280,10 +436,13 @@ export class XNoteViewer {
 		// Group 1: Tools
 		const toolsGroup = addGroup("Tools");
 		const toolDefs: Array<{ id: EditorTool; title: string; icon: () => SVGSVGElement }> = [
-			{ id: "hand", title: "Hand / Pan (V)", icon: ICONS.hand },
-			{ id: "pen", title: "Pen (P)", icon: ICONS.pen },
-			{ id: "highlighter", title: "Highlighter (H)", icon: ICONS.highlighter },
-			{ id: "eraser", title: "Eraser (E)", icon: ICONS.eraser },
+			{ id: "hand", title: "Hand / Pan (V / 1)", icon: ICONS.hand },
+			{ id: "select", title: "Select / Transform (A / 2)", icon: ICONS.select },
+			{ id: "pen", title: "Pen (P / 3)", icon: ICONS.pen },
+			{ id: "highlighter", title: "Highlighter (H / 4)", icon: ICONS.highlighter },
+			{ id: "eraser", title: "Eraser (E / 5)", icon: ICONS.eraser },
+			{ id: "shape", title: "Shape (S / 6)", icon: ICONS.shape },
+			{ id: "text", title: "Text / LaTeX (T / 7)", icon: ICONS.text },
 		];
 		for (const def of toolDefs) {
 			const b = mkBtn(toolsGroup, def.icon(), def.title, () => this.setTool(def.id), "xnote-icon-btn");
@@ -293,8 +452,8 @@ export class XNoteViewer {
 
 		addSep();
 
-		// Group 2: Tool Style popover trigger
-		const styleGroup = addGroup("Tool Style");
+		// Group 2: Tool Style popover trigger + Insert Image
+		const styleGroup = addGroup("Tool Style and Insert");
 		const styleBtn = document.createElement("button");
 		styleBtn.type = "button";
 		styleBtn.className = "xnote-btn xnote-style-btn";
@@ -311,6 +470,17 @@ export class XNoteViewer {
 		styleGroup.appendChild(styleBtn);
 		this.styleTriggerBtn = styleBtn;
 
+		this.fileInput = document.createElement("input");
+		this.fileInput.type = "file";
+		this.fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+		this.fileInput.hidden = true;
+		this.fileInput.addEventListener("change", () => {
+			const file = this.fileInput.files?.[0];
+			this.fileInput.value = "";
+			if (file) void this.insertImageBlob(file);
+		});
+		mkBtn(styleGroup, ICONS.image(), "Insert image (or paste image)", () => this.fileInput.click(), "xnote-icon-btn");
+
 		// Style popover (button-revealing-a-panel, NOT role="menu")
 		const popover = document.createElement("div");
 		popover.id = "xnote-style-popover";
@@ -318,7 +488,7 @@ export class XNoteViewer {
 		popover.className = "xnote-popover";
 		this.stylePopover = popover;
 
-		// Tip selector section (Pen)
+		// Pen tip section
 		this.tipGroup = document.createElement("div");
 		this.tipGroup.className = "xnote-pop-section";
 		const tipLabel = document.createElement("div");
@@ -364,7 +534,7 @@ export class XNoteViewer {
 		this.neonRow.append(this.neonCheckbox, neonText);
 		popover.appendChild(this.neonRow);
 
-		// Highlighter controls
+		// Highlighter section
 		this.highlighterSection = document.createElement("div");
 		this.highlighterSection.className = "xnote-pop-section";
 		const hlAlphaHeader = document.createElement("div");
@@ -398,6 +568,190 @@ export class XNoteViewer {
 		hlInvRow.append(this.hlInverseCheckbox, hlInvText);
 		this.highlighterSection.append(hlAlphaHeader, this.hlAlphaInput, hlInvRow);
 		popover.appendChild(this.highlighterSection);
+
+		// Eraser mode section
+		this.eraseModeSection = document.createElement("div");
+		this.eraseModeSection.className = "xnote-pop-section";
+		const emLabel = document.createElement("div");
+		emLabel.className = "xnote-pop-label";
+		emLabel.textContent = "Eraser Mode";
+		const emRow = document.createElement("div");
+		emRow.className = "xnote-seg-row";
+		for (const m of [
+			{ id: "stroke" as EraseMode, text: "Whole stroke" },
+			{ id: "area" as EraseMode, text: "Partial (area)" },
+		]) {
+			const eb = document.createElement("button");
+			eb.type = "button";
+			eb.className = "xnote-btn xnote-tip-btn";
+			eb.textContent = m.text;
+			eb.setAttribute("aria-pressed", String(this.tools.eraseMode === m.id));
+			eb.addEventListener("click", () => {
+				this.tools.eraseMode = m.id;
+				this.syncStyleUi();
+			});
+			emRow.appendChild(eb);
+			this.eraseModeButtons.set(m.id, eb);
+		}
+		this.eraseModeSection.append(emLabel, emRow);
+		popover.appendChild(this.eraseModeSection);
+
+		// Shape section
+		this.shapeSection = document.createElement("div");
+		this.shapeSection.className = "xnote-pop-section";
+		const shLabel = document.createElement("div");
+		shLabel.className = "xnote-pop-label";
+		shLabel.textContent = "Shape";
+		const shGrid = document.createElement("div");
+		shGrid.className = "xnote-shape-grid";
+		for (const sk of [
+			{ id: "line" as ShapeKindOption, text: "Line" },
+			{ id: "arrow" as ShapeKindOption, text: "Arrow" },
+			{ id: "rectangle" as ShapeKindOption, text: "Rect" },
+			{ id: "ellipse" as ShapeKindOption, text: "Ellipse" },
+			{ id: "triangle" as ShapeKindOption, text: "Triangle" },
+			{ id: "axes" as ShapeKindOption, text: "Axes" },
+			{ id: "numberline" as ShapeKindOption, text: "Num line" },
+		]) {
+			const sb = document.createElement("button");
+			sb.type = "button";
+			sb.className = "xnote-btn xnote-tip-btn";
+			sb.textContent = sk.text;
+			sb.setAttribute("aria-pressed", String(this.tools.shapeKind === sk.id));
+			sb.addEventListener("click", () => {
+				this.tools.shapeKind = sk.id;
+				this.syncStyleUi();
+			});
+			shGrid.appendChild(sb);
+			this.shapeKindButtons.set(sk.id, sb);
+		}
+		const shFlags = document.createElement("div");
+		shFlags.className = "xnote-pop-inline-flags";
+		const shDashLabel = document.createElement("label");
+		shDashLabel.className = "xnote-pop-check";
+		this.shapeDashedCheckbox = document.createElement("input");
+		this.shapeDashedCheckbox.type = "checkbox";
+		this.shapeDashedCheckbox.addEventListener("change", () => {
+			this.tools.shapeDashed = this.shapeDashedCheckbox.checked;
+		});
+		shDashLabel.append(this.shapeDashedCheckbox, document.createTextNode("Dashed"));
+
+		const shNeonLabel = document.createElement("label");
+		shNeonLabel.className = "xnote-pop-check";
+		this.shapeNeonCheckbox = document.createElement("input");
+		this.shapeNeonCheckbox.type = "checkbox";
+		this.shapeNeonCheckbox.addEventListener("change", () => {
+			this.tools.shapeNeon = this.shapeNeonCheckbox.checked;
+		});
+		shNeonLabel.append(this.shapeNeonCheckbox, document.createTextNode("Neon"));
+
+		const shFillLabel = document.createElement("label");
+		shFillLabel.className = "xnote-pop-check";
+		this.shapeFillCheckbox = document.createElement("input");
+		this.shapeFillCheckbox.type = "checkbox";
+		this.shapeFillCheckbox.addEventListener("change", () => {
+			this.tools.shapeFillEnabled = this.shapeFillCheckbox.checked;
+		});
+		this.shapeFillPicker = document.createElement("input");
+		this.shapeFillPicker.type = "color";
+		this.shapeFillPicker.className = "xnote-color-input";
+		this.shapeFillPicker.title = "Shape fill color";
+		this.shapeFillPicker.setAttribute("aria-label", "Shape fill color");
+		this.shapeFillPicker.value = rgbaToHex(this.tools.shapeFillColor);
+		this.shapeFillPicker.addEventListener("input", () => {
+			const c = hexToRgba(this.shapeFillPicker.value, 90);
+			if (c) this.tools.shapeFillColor = c;
+		});
+		shFillLabel.append(this.shapeFillCheckbox, document.createTextNode("Fill"), this.shapeFillPicker);
+		shFlags.append(shDashLabel, shNeonLabel, shFillLabel);
+		this.shapeSection.append(shLabel, shGrid, shFlags);
+		popover.appendChild(this.shapeSection);
+
+		// Text / LaTeX section
+		this.textSection = document.createElement("div");
+		this.textSection.className = "xnote-pop-section";
+		const txModeRow = document.createElement("div");
+		txModeRow.className = "xnote-seg-row";
+		for (const m of [
+			{ id: "text" as const, text: "Plain Text" },
+			{ id: "math" as const, text: "LaTeX Math" },
+		]) {
+			const tb = document.createElement("button");
+			tb.type = "button";
+			tb.className = "xnote-btn xnote-tip-btn";
+			tb.textContent = m.text;
+			tb.addEventListener("click", () => {
+				this.tools.textMath = m.id === "math";
+				this.syncStyleUi();
+			});
+			txModeRow.appendChild(tb);
+			this.textMathButtons.set(m.id, tb);
+		}
+		const txFontRow = document.createElement("div");
+		txFontRow.className = "xnote-pop-header";
+		const txFontLbl = document.createElement("span");
+		txFontLbl.className = "xnote-pop-label";
+		txFontLbl.textContent = "Font";
+		this.textFontSelect = document.createElement("select");
+		this.textFontSelect.className = "xnote-select";
+		this.textFontSelect.setAttribute("aria-label", "Text font family");
+		for (const f of [
+			{ id: "sans", name: "Sans" },
+			{ id: "serif", name: "Serif" },
+			{ id: "mono", name: "Mono" },
+			{ id: "hand", name: "Hand" },
+		]) {
+			const opt = document.createElement("option");
+			opt.value = f.id;
+			opt.textContent = f.name;
+			this.textFontSelect.appendChild(opt);
+		}
+		this.textFontSelect.addEventListener("change", () => {
+			this.tools.textFontFace = this.textFontSelect.value as FontFaceOption;
+		});
+		txFontRow.append(txFontLbl, this.textFontSelect);
+
+		const txFmtRow = document.createElement("div");
+		txFmtRow.className = "xnote-fmt-row";
+		const mkFmt = (txt: string, label: string, onClick: () => void) => {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className = "xnote-btn xnote-tip-btn";
+			b.textContent = txt;
+			b.setAttribute("aria-label", label);
+			b.addEventListener("click", onClick);
+			txFmtRow.appendChild(b);
+			return b;
+		};
+		this.textBoldBtn = mkFmt("B", "Bold", () => {
+			this.tools.textBold = !this.tools.textBold;
+			this.syncStyleUi();
+		});
+		this.textItalicBtn = mkFmt("I", "Italic", () => {
+			this.tools.textItalic = !this.tools.textItalic;
+			this.syncStyleUi();
+		});
+		this.textUnderlineBtn = mkFmt("U", "Underline", () => {
+			this.tools.textUnderline = !this.tools.textUnderline;
+			this.syncStyleUi();
+		});
+		this.textStrikeBtn = mkFmt("S", "Strikethrough", () => {
+			this.tools.textStrike = !this.tools.textStrike;
+			this.syncStyleUi();
+		});
+		for (const al of [
+			{ id: "left" as TextAlign, txt: "L" },
+			{ id: "center" as TextAlign, txt: "C" },
+			{ id: "right" as TextAlign, txt: "R" },
+		]) {
+			const b = mkFmt(al.txt, `Align ${al.id}`, () => {
+				this.tools.textAlign = al.id;
+				this.syncStyleUi();
+			});
+			this.textAlignButtons.set(al.id, b);
+		}
+		this.textSection.append(txModeRow, txFontRow, txFmtRow);
+		popover.appendChild(this.textSection);
 
 		// Color palette section
 		this.colorSection = document.createElement("div");
@@ -434,8 +788,8 @@ export class XNoteViewer {
 		popover.appendChild(this.colorSection);
 
 		// Size slider section
-		const sizeSection = document.createElement("div");
-		sizeSection.className = "xnote-pop-section";
+		this.sizeSection = document.createElement("div");
+		this.sizeSection.className = "xnote-pop-section";
 		const sizeHeader = document.createElement("div");
 		sizeHeader.className = "xnote-pop-header";
 		this.sizeLabelTitle = document.createElement("span");
@@ -448,18 +802,28 @@ export class XNoteViewer {
 		this.sizeInput.setAttribute("aria-label", "Tool size");
 		this.sizeInput.addEventListener("input", () => {
 			const v = Number(this.sizeInput.value);
-			if (this.tools.activeTool === "highlighter") {
-				this.tools.highlighterWidth = v;
-			} else if (this.tools.activeTool === "eraser") {
-				this.tools.eraserRadius = v;
-				this.updateEraserCursorSize();
-			} else {
-				this.tools.penWidth = v;
+			switch (this.tools.activeTool) {
+				case "highlighter":
+					this.tools.highlighterWidth = v;
+					break;
+				case "eraser":
+					this.tools.eraserRadius = v;
+					this.updateEraserCursorSize();
+					break;
+				case "shape":
+					this.tools.shapeWidth = v;
+					break;
+				case "text":
+					this.tools.textSizePt = v;
+					break;
+				default:
+					this.tools.penWidth = v;
+					break;
 			}
 			this.syncStyleUi();
 		});
-		sizeSection.append(sizeHeader, this.sizeInput);
-		popover.appendChild(sizeSection);
+		this.sizeSection.append(sizeHeader, this.sizeInput);
+		popover.appendChild(this.sizeSection);
 
 		popover.addEventListener("toggle", (e) => {
 			const open = (e as ToggleEvent).newState === "open";
@@ -526,6 +890,7 @@ export class XNoteViewer {
 
 		container.appendChild(bar);
 		container.appendChild(popover);
+		container.appendChild(this.fileInput);
 		container.appendChild(this.pagesEl);
 		container.appendChild(this.eraserCursor);
 		container.appendChild(this.statusEl);
@@ -543,6 +908,7 @@ export class XNoteViewer {
 		this.resizeObserver.observe(this.pagesEl);
 
 		this.pagesEl.addEventListener("scroll", () => this.scheduleActivePageUpdate(), { passive: true });
+		window.addEventListener("paste", (e: ClipboardEvent) => this.handlePaste(e));
 
 		this.setupGestures();
 		this.setupPointerEditing();
@@ -602,7 +968,13 @@ export class XNoteViewer {
 	}
 
 	private setTool(tool: EditorTool): void {
+		if (this.activeTextEdit && tool !== "text") {
+			void this.commitTextEdit();
+		}
 		this.cancelActiveGesture();
+		if (tool !== "select" && this.selection) {
+			this.clearSelection();
+		}
 		this.tools.activeTool = tool;
 		for (const [id, btn] of this.toolButtons) {
 			btn.setAttribute("aria-pressed", String(id === tool));
@@ -614,8 +986,10 @@ export class XNoteViewer {
 	private updateCursorMode(): void {
 		const effective: EditorTool = this.spacePanning ? "hand" : this.tools.activeTool;
 		this.pagesEl.classList.toggle("tool-hand", effective === "hand");
-		this.pagesEl.classList.toggle("tool-draw", effective === "pen" || effective === "highlighter");
+		this.pagesEl.classList.toggle("tool-select", effective === "select");
+		this.pagesEl.classList.toggle("tool-draw", effective === "pen" || effective === "highlighter" || effective === "shape");
 		this.pagesEl.classList.toggle("tool-eraser", effective === "eraser");
+		this.pagesEl.classList.toggle("tool-text", effective === "text");
 		if (effective !== "eraser") {
 			this.eraserCursor.hidden = true;
 		} else if (this.lastPointerPos) {
@@ -623,24 +997,73 @@ export class XNoteViewer {
 		}
 	}
 
+	private activeColorForUi(): Rgba {
+		switch (this.tools.activeTool) {
+			case "highlighter":
+				return this.tools.highlighterColor;
+			case "shape":
+				return this.tools.shapeColor;
+			case "text":
+				return this.tools.textColor;
+			default:
+				return this.tools.penColor;
+		}
+	}
+
 	private applyActiveColor(color: Rgba): void {
-		if (this.tools.activeTool === "highlighter") {
-			this.tools.highlighterColor = color;
-		} else {
-			this.tools.penColor = color;
-			if (this.tools.activeTool !== "pen") {
-				this.setTool("pen");
-				return;
-			}
+		if (this.tools.activeTool === "select" && this.selection && this.doc) {
+			this.recolorSelection(color);
+			this.tools.penColor = [...color];
+			this.syncStyleUi();
+			return;
+		}
+		switch (this.tools.activeTool) {
+			case "highlighter":
+				this.tools.highlighterColor = color;
+				break;
+			case "shape":
+				this.tools.shapeColor = color;
+				break;
+			case "text":
+				this.tools.textColor = color;
+				break;
+			default:
+				this.tools.penColor = color;
+				if (this.tools.activeTool !== "pen") {
+					this.setTool("pen");
+					return;
+				}
 		}
 		this.syncStyleUi();
+	}
+
+	private recolorSelection(color: Rgba): void {
+		if (!this.doc || !this.selection) return;
+		const { pageIndex, indices } = this.selection;
+		const page = this.doc.manifest.pages[pageIndex];
+		if (!page) return;
+		const prev: Array<{ index: number; item: Item }> = [];
+		const next: Array<{ index: number; item: Item }> = [];
+		for (const idx of indices) {
+			const orig = page.items[idx];
+			if (!orig) continue;
+			const updated = recolorItem(orig, color);
+			if (!updated) continue;
+			prev.push({ index: idx, item: structuredClone(orig) });
+			next.push({ index: idx, item: updated });
+		}
+		if (next.length === 0) return;
+		const edit: XNoteEdit = { type: "replaceItems", pageIndex, prev, next, label: "Recolor selection" };
+		applyEdit(this.doc.manifest, edit);
+		void this.renderSinglePage(pageIndex);
+		this.options.onEdit(edit);
+		this.announce("Selection recolored");
 	}
 
 	private renderPaletteSwatches(): void {
 		const palette = this.useDarkPalette ? INK_PALETTE_DARK : INK_PALETTE_LIGHT;
 		this.paletteToggleBtn.textContent = this.useDarkPalette ? "Dark set" : "Light set";
-		const activeColor =
-			this.tools.activeTool === "highlighter" ? this.tools.highlighterColor : this.tools.penColor;
+		const activeColor = this.activeColorForUi();
 		this.paletteGrid.replaceChildren();
 		for (const c of palette) {
 			const sw = document.createElement("button");
@@ -660,12 +1083,19 @@ export class XNoteViewer {
 		const t = this.tools.activeTool;
 		const isHl = t === "highlighter";
 		const isEr = t === "eraser";
-		const showPen = !isHl && !isEr;
+		const isSh = t === "shape";
+		const isTx = t === "text";
+		const isSel = t === "select";
+		const showPen = t === "pen" || t === "hand";
 
 		this.tipGroup.hidden = !showPen;
 		this.neonRow.hidden = !showPen;
 		this.highlighterSection.hidden = !isHl;
+		this.eraseModeSection.hidden = !isEr;
+		this.shapeSection.hidden = !isSh;
+		this.textSection.hidden = !isTx;
 		this.colorSection.hidden = isEr;
+		this.sizeSection.hidden = isSel;
 
 		for (const [tip, btn] of this.tipButtons) {
 			btn.setAttribute("aria-pressed", String(this.tools.penTip === tip));
@@ -675,6 +1105,28 @@ export class XNoteViewer {
 		this.hlAlphaLabel.textContent = `${Math.round(this.tools.highlighterAlpha * 100)}%`;
 		this.hlInverseCheckbox.checked = this.tools.highlighterInverse;
 
+		for (const [em, btn] of this.eraseModeButtons) {
+			btn.setAttribute("aria-pressed", String(this.tools.eraseMode === em));
+		}
+		for (const [sk, btn] of this.shapeKindButtons) {
+			btn.setAttribute("aria-pressed", String(this.tools.shapeKind === sk));
+		}
+		this.shapeDashedCheckbox.checked = this.tools.shapeDashed;
+		this.shapeNeonCheckbox.checked = this.tools.shapeNeon;
+		this.shapeFillCheckbox.checked = this.tools.shapeFillEnabled;
+
+		this.textMathButtons.get("text")?.setAttribute("aria-pressed", String(!this.tools.textMath));
+		this.textMathButtons.get("math")?.setAttribute("aria-pressed", String(this.tools.textMath));
+		this.textFontSelect.value = this.tools.textFontFace;
+		this.textBoldBtn.setAttribute("aria-pressed", String(this.tools.textBold));
+		this.textItalicBtn.setAttribute("aria-pressed", String(this.tools.textItalic));
+		this.textUnderlineBtn.setAttribute("aria-pressed", String(this.tools.textUnderline));
+		this.textStrikeBtn.setAttribute("aria-pressed", String(this.tools.textStrike));
+		for (const [al, btn] of this.textAlignButtons) {
+			btn.setAttribute("aria-pressed", String(this.tools.textAlign === al));
+		}
+
+		this.styleSwatchDot.classList.remove("is-eraser");
 		if (isEr) {
 			this.styleSwatchDot.style.backgroundColor = "transparent";
 			this.styleSwatchDot.classList.add("is-eraser");
@@ -686,7 +1138,6 @@ export class XNoteViewer {
 			this.sizeInput.value = String(this.tools.eraserRadius);
 			this.sizeValueLabel.textContent = `${Math.round(this.tools.eraserRadius)}px`;
 		} else if (isHl) {
-			this.styleSwatchDot.classList.remove("is-eraser");
 			this.styleSwatchDot.style.backgroundColor = rgbaToCss(this.tools.highlighterColor);
 			this.styleSizeLabel.textContent = `${Math.round(this.tools.highlighterWidth)}px`;
 			this.sizeLabelTitle.textContent = "Width";
@@ -696,8 +1147,31 @@ export class XNoteViewer {
 			this.sizeInput.value = String(this.tools.highlighterWidth);
 			this.sizeValueLabel.textContent = `${Math.round(this.tools.highlighterWidth)}px`;
 			this.colorPicker.value = rgbaToHex(this.tools.highlighterColor);
+		} else if (isSh) {
+			this.styleSwatchDot.style.backgroundColor = rgbaToCss(this.tools.shapeColor);
+			this.styleSizeLabel.textContent = `${this.tools.shapeWidth}px`;
+			this.sizeLabelTitle.textContent = "Stroke width";
+			this.sizeInput.min = "1";
+			this.sizeInput.max = "24";
+			this.sizeInput.step = "0.5";
+			this.sizeInput.value = String(this.tools.shapeWidth);
+			this.sizeValueLabel.textContent = `${this.tools.shapeWidth}px`;
+			this.colorPicker.value = rgbaToHex(this.tools.shapeColor);
+		} else if (isTx) {
+			this.styleSwatchDot.style.backgroundColor = rgbaToCss(this.tools.textColor);
+			this.styleSizeLabel.textContent = `${this.tools.textSizePt}pt`;
+			this.sizeLabelTitle.textContent = "Font size";
+			this.sizeInput.min = "8";
+			this.sizeInput.max = "72";
+			this.sizeInput.step = "1";
+			this.sizeInput.value = String(this.tools.textSizePt);
+			this.sizeValueLabel.textContent = `${this.tools.textSizePt}pt`;
+			this.colorPicker.value = rgbaToHex(this.tools.textColor);
+		} else if (isSel) {
+			this.styleSwatchDot.style.backgroundColor = rgbaToCss(this.tools.penColor);
+			this.styleSizeLabel.textContent = "Color";
+			this.colorPicker.value = rgbaToHex(this.tools.penColor);
 		} else {
-			this.styleSwatchDot.classList.remove("is-eraser");
 			this.styleSwatchDot.style.backgroundColor = rgbaToCss(this.tools.penColor);
 			this.styleSizeLabel.textContent = `${this.tools.penWidth}px`;
 			this.sizeLabelTitle.textContent = "Width";
@@ -786,6 +1260,563 @@ export class XNoteViewer {
 		});
 	}
 
+	// ── Selection Overlay ────────────────────────────────────────────────────
+
+	private clearSelection(): void {
+		this.selection = null;
+		this.selectionBoxEl?.remove();
+		this.selectionBoxEl = null;
+	}
+
+	private setSelection(pageIndex: number, indices: Iterable<number>): void {
+		const set = new Set<number>();
+		const page = this.doc?.manifest.pages[pageIndex];
+		if (page) {
+			for (const i of indices) {
+				if (i >= 0 && i < page.items.length && !page.items[i]?.locked) set.add(i);
+			}
+		}
+		if (set.size === 0) {
+			this.clearSelection();
+			return;
+		}
+		this.selection = { pageIndex, indices: set };
+		this.renderSelectionOverlay();
+	}
+
+	private renderSelectionOverlay(overrideBounds?: Bounds): void {
+		this.selectionBoxEl?.remove();
+		this.selectionBoxEl = null;
+		if (!this.doc || !this.selection || this.selection.indices.size === 0) return;
+		const { pageIndex, indices } = this.selection;
+		const ref = this.pageRefs[pageIndex];
+		const page = this.doc.manifest.pages[pageIndex];
+		if (!ref || !page) return;
+		const bounds = overrideBounds ?? unionBounds(page.items, indices);
+		if (!bounds) return;
+
+		const box = document.createElement("div");
+		box.className = "xnote-selection-box";
+		box.dataset.pageIndex = String(pageIndex);
+		box.style.left = `${bounds.x * this.zoom}px`;
+		box.style.top = `${bounds.y * this.zoom}px`;
+		box.style.width = `${Math.max(8, bounds.w * this.zoom)}px`;
+		box.style.height = `${Math.max(8, bounds.h * this.zoom)}px`;
+
+		for (const dir of ["nw", "ne", "sw", "se", "w", "e"] as HandleDir[]) {
+			const h = document.createElement("div");
+			h.className = `xnote-handle xnote-handle-${dir}`;
+			h.dataset.handle = dir;
+			box.appendChild(h);
+		}
+
+		// Mini floating action bar
+		const bar = document.createElement("div");
+		bar.className = "xnote-sel-actions";
+		bar.addEventListener("pointerdown", (e) => e.stopPropagation());
+		const singleIdx = indices.size === 1 ? Array.from(indices)[0] : -1;
+		const singleItem = singleIdx >= 0 ? page.items[singleIdx] : null;
+		if (singleItem && singleItem.kind === "text") {
+			const editBtn = document.createElement("button");
+			editBtn.type = "button";
+			editBtn.className = "xnote-btn xnote-mini-btn";
+			editBtn.textContent = "Edit";
+			editBtn.addEventListener("click", () => this.openTextEditor(pageIndex, singleItem.pos, singleIdx, singleItem));
+			bar.appendChild(editBtn);
+		}
+		const dupBtn = document.createElement("button");
+		dupBtn.type = "button";
+		dupBtn.className = "xnote-btn xnote-mini-btn";
+		dupBtn.textContent = "Duplicate";
+		dupBtn.addEventListener("click", () => this.duplicateSelection());
+		const delBtn = document.createElement("button");
+		delBtn.type = "button";
+		delBtn.className = "xnote-btn xnote-mini-btn";
+		delBtn.textContent = "Delete";
+		delBtn.addEventListener("click", () => this.deleteSelection());
+		bar.append(dupBtn, delBtn);
+		box.appendChild(bar);
+
+		ref.wrap.appendChild(box);
+		this.selectionBoxEl = box;
+	}
+
+	private updateSelectionBoxBounds(b: Bounds): void {
+		if (!this.selectionBoxEl) return;
+		this.selectionBoxEl.style.left = `${b.x * this.zoom}px`;
+		this.selectionBoxEl.style.top = `${b.y * this.zoom}px`;
+		this.selectionBoxEl.style.width = `${Math.max(8, b.w * this.zoom)}px`;
+		this.selectionBoxEl.style.height = `${Math.max(8, b.h * this.zoom)}px`;
+	}
+
+	private deleteSelection(): void {
+		if (!this.doc || !this.selection || this.selection.indices.size === 0) return;
+		const { pageIndex, indices } = this.selection;
+		const page = this.doc.manifest.pages[pageIndex];
+		if (!page) return;
+		const removed = Array.from(indices)
+			.sort((a, b) => a - b)
+			.map((index) => ({ index, item: structuredClone(page.items[index]) }))
+			.filter((r) => r.item !== undefined);
+		if (removed.length === 0) return;
+		this.clearSelection();
+		const edit: XNoteEdit = { type: "removeItems", pageIndex, removed };
+		applyEdit(this.doc.manifest, edit);
+		void this.renderSinglePage(pageIndex);
+		this.options.onEdit(edit);
+		this.announce(`Deleted ${removed.length} item${removed.length === 1 ? "" : "s"}`);
+	}
+
+	private duplicateSelection(): void {
+		if (!this.doc || !this.selection || this.selection.indices.size === 0) return;
+		const { pageIndex, indices } = this.selection;
+		const page = this.doc.manifest.pages[pageIndex];
+		if (!page) return;
+		const startIdx = page.items.length;
+		const items: Array<{ index: number; item: Item }> = [];
+		const newIndices: number[] = [];
+		let k = 0;
+		for (const idx of Array.from(indices).sort((a, b) => a - b)) {
+			const orig = page.items[idx];
+			if (!orig) continue;
+			const copy = translateItem(orig, 20, 20);
+			delete copy.id;
+			items.push({ index: startIdx + k, item: copy });
+			newIndices.push(startIdx + k);
+			k++;
+		}
+		if (items.length === 0) return;
+		const edit: XNoteEdit = { type: "addItems", pageIndex, items, label: "Duplicate items" };
+		applyEdit(this.doc.manifest, edit);
+		void this.renderSinglePage(pageIndex);
+		this.setSelection(pageIndex, newIndices);
+		this.options.onEdit(edit);
+		this.announce(`Duplicated ${items.length} item${items.length === 1 ? "" : "s"}`);
+	}
+
+	private nudgeSelection(dx: number, dy: number): void {
+		if (!this.doc || !this.selection || this.selection.indices.size === 0) return;
+		const { pageIndex, indices } = this.selection;
+		const page = this.doc.manifest.pages[pageIndex];
+		if (!page) return;
+		const prev: Array<{ index: number; item: Item }> = [];
+		const next: Array<{ index: number; item: Item }> = [];
+		for (const idx of indices) {
+			const orig = page.items[idx];
+			if (!orig) continue;
+			prev.push({ index: idx, item: structuredClone(orig) });
+			next.push({ index: idx, item: translateItem(orig, dx, dy) });
+		}
+		if (next.length === 0) return;
+		const edit: XNoteEdit = { type: "replaceItems", pageIndex, prev, next, label: "Move items" };
+		applyEdit(this.doc.manifest, edit);
+		void this.renderSinglePage(pageIndex);
+		this.renderSelectionOverlay();
+		this.options.onEdit(edit);
+	}
+
+	// ── Text & LaTeX Inline Editor ───────────────────────────────────────────
+
+	private openTextEditor(
+		pageIndex: number,
+		pos: [number, number],
+		itemIndex: number | null,
+		existing: TextItem | null,
+	): void {
+		if (!this.doc) return;
+		if (this.activeTextEdit) void this.commitTextEdit();
+		this.clearSelection();
+
+		const ref = this.pageRefs[pageIndex];
+		const page = this.doc.manifest.pages[pageIndex];
+		if (!ref || !page) return;
+
+		const fontFace = (existing?.font_face as FontFaceOption | undefined) ?? this.tools.textFontFace;
+		const sizePt = existing?.point_size ?? this.tools.textSizePt;
+		const width = existing?.width ?? 260;
+		const rgba: Rgba = existing?.rgba ? [...existing.rgba] : [...this.tools.textColor];
+		const isMath = existing?.math ?? this.tools.textMath;
+
+		const wrapEl = document.createElement("div");
+		wrapEl.className = "xnote-text-editor";
+		wrapEl.style.left = `${Math.max(4, Math.min(pos[0], page.width - 120)) * this.zoom}px`;
+		wrapEl.style.top = `${Math.max(4, Math.min(pos[1], page.height - 60)) * this.zoom}px`;
+		wrapEl.style.width = `${Math.max(180, width * this.zoom)}px`;
+		wrapEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+		wrapEl.addEventListener("keydown", (e) => e.stopPropagation());
+
+		const miniBar = document.createElement("div");
+		miniBar.className = "xnote-text-minibar";
+
+		const mathToggle = document.createElement("button");
+		mathToggle.type = "button";
+		mathToggle.className = "xnote-btn xnote-mini-btn";
+		mathToggle.textContent = "LaTeX";
+		mathToggle.setAttribute("aria-pressed", String(isMath));
+
+		const bBtn = document.createElement("button");
+		bBtn.type = "button";
+		bBtn.className = "xnote-btn xnote-mini-btn";
+		bBtn.textContent = "B";
+		const iBtn = document.createElement("button");
+		iBtn.type = "button";
+		iBtn.className = "xnote-btn xnote-mini-btn";
+		iBtn.textContent = "I";
+		const uBtn = document.createElement("button");
+		uBtn.type = "button";
+		uBtn.className = "xnote-btn xnote-mini-btn";
+		uBtn.textContent = "U";
+		const sBtn = document.createElement("button");
+		sBtn.type = "button";
+		sBtn.className = "xnote-btn xnote-mini-btn";
+		sBtn.textContent = "S";
+
+		const szDec = document.createElement("button");
+		szDec.type = "button";
+		szDec.className = "xnote-btn xnote-mini-btn";
+		szDec.textContent = "−";
+		const szLbl = document.createElement("span");
+		szLbl.className = "xnote-pop-value";
+		const szInc = document.createElement("button");
+		szInc.type = "button";
+		szInc.className = "xnote-btn xnote-mini-btn";
+		szInc.textContent = "+";
+
+		const doneBtn = document.createElement("button");
+		doneBtn.type = "button";
+		doneBtn.className = "xnote-btn xnote-mini-btn xnote-btn-primary";
+		doneBtn.textContent = "Done";
+		const cancelBtn = document.createElement("button");
+		cancelBtn.type = "button";
+		cancelBtn.className = "xnote-btn xnote-mini-btn";
+		cancelBtn.textContent = "Cancel";
+
+		miniBar.append(mathToggle, bBtn, iBtn, uBtn, sBtn, szDec, szLbl, szInc, cancelBtn, doneBtn);
+
+		const textarea = document.createElement("textarea");
+		textarea.className = "xnote-text-input";
+		textarea.value = existing?.text ?? "";
+		textarea.placeholder = isMath ? "Enter LaTeX (e.g. \\int_0^1 x^2\\,dx)" : "Type note text...";
+		textarea.rows = Math.max(2, (existing?.text.split("\n").length ?? 1));
+
+		const previewEl = document.createElement("div");
+		previewEl.className = "xnote-latex-preview";
+		previewEl.hidden = !isMath;
+
+		wrapEl.append(miniBar, textarea, previewEl);
+		ref.wrap.appendChild(wrapEl);
+
+		const state: ActiveTextEdit = {
+			pageIndex,
+			itemIndex,
+			origItem: existing ? structuredClone(existing) : null,
+			pos: [pos[0], pos[1]],
+			width,
+			rgba,
+			sizePt,
+			fontFace,
+			bold: existing?.bold ?? this.tools.textBold,
+			italic: existing?.italic ?? this.tools.textItalic,
+			underline: existing?.underline ?? this.tools.textUnderline,
+			strike: existing?.strike ?? this.tools.textStrike,
+			align: existing?.align ?? this.tools.textAlign,
+			math: isMath,
+			wrapEl,
+			textarea,
+			previewEl,
+		};
+		this.activeTextEdit = state;
+
+		const syncOverlay = () => {
+			mathToggle.setAttribute("aria-pressed", String(state.math));
+			bBtn.setAttribute("aria-pressed", String(state.bold));
+			iBtn.setAttribute("aria-pressed", String(state.italic));
+			uBtn.setAttribute("aria-pressed", String(state.underline));
+			sBtn.setAttribute("aria-pressed", String(state.strike));
+			szLbl.textContent = `${state.sizePt}pt`;
+			textarea.style.fontWeight = state.bold ? "700" : "400";
+			textarea.style.fontStyle = state.italic ? "italic" : "normal";
+			textarea.style.textAlign = state.align;
+			textarea.placeholder = state.math ? "Enter LaTeX (e.g. \\frac{a}{b})" : "Type note text...";
+			previewEl.hidden = !state.math;
+			if (state.math) {
+				previewEl.replaceChildren();
+				if (textarea.value.trim()) {
+					katex.render(textarea.value, previewEl, {
+						displayMode: true,
+						throwOnError: false,
+						output: "html",
+					});
+				} else {
+					previewEl.textContent = "LaTeX preview";
+				}
+			}
+			textarea.style.height = "auto";
+			textarea.style.height = `${Math.max(44, textarea.scrollHeight)}px`;
+		};
+
+		mathToggle.addEventListener("click", () => {
+			state.math = !state.math;
+			syncOverlay();
+		});
+		bBtn.addEventListener("click", () => {
+			state.bold = !state.bold;
+			syncOverlay();
+		});
+		iBtn.addEventListener("click", () => {
+			state.italic = !state.italic;
+			syncOverlay();
+		});
+		uBtn.addEventListener("click", () => {
+			state.underline = !state.underline;
+			syncOverlay();
+		});
+		sBtn.addEventListener("click", () => {
+			state.strike = !state.strike;
+			syncOverlay();
+		});
+		szDec.addEventListener("click", () => {
+			state.sizePt = Math.max(8, state.sizePt - 2);
+			syncOverlay();
+		});
+		szInc.addEventListener("click", () => {
+			state.sizePt = Math.min(72, state.sizePt + 2);
+			syncOverlay();
+		});
+		doneBtn.addEventListener("click", () => void this.commitTextEdit());
+		cancelBtn.addEventListener("click", () => this.cancelTextEdit());
+		textarea.addEventListener("input", syncOverlay);
+		textarea.addEventListener("keydown", (e) => {
+			if (e.key === "Escape") {
+				e.preventDefault();
+				this.cancelTextEdit();
+			} else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+				e.preventDefault();
+				void this.commitTextEdit();
+			}
+		});
+		wrapEl.addEventListener("focusout", (e) => {
+			const nextTarget = e.relatedTarget as Node | null;
+			if (nextTarget && wrapEl.contains(nextTarget)) return;
+			// Delay slightly so button clicks inside miniBar settle cleanly.
+			setTimeout(() => {
+				if (this.activeTextEdit === state && !wrapEl.contains(document.activeElement)) {
+					void this.commitTextEdit();
+				}
+			}, 120);
+		});
+
+		if (itemIndex !== null) {
+			void this.renderSinglePage(pageIndex, new Set([itemIndex]));
+		}
+		syncOverlay();
+		requestAnimationFrame(() => textarea.focus());
+	}
+
+	private cancelTextEdit(): void {
+		const st = this.activeTextEdit;
+		if (!st) return;
+		this.activeTextEdit = null;
+		st.wrapEl.remove();
+		if (st.itemIndex !== null) {
+			void this.renderSinglePage(st.pageIndex);
+		}
+	}
+
+	private async commitTextEdit(): Promise<void> {
+		const st = this.activeTextEdit;
+		if (!st || !this.doc) return;
+		this.activeTextEdit = null;
+		const text = st.textarea.value;
+		st.wrapEl.remove();
+
+		const page = this.doc.manifest.pages[st.pageIndex];
+		if (!page) return;
+
+		if (st.itemIndex === null || !st.origItem) {
+			if (!text.trim()) return;
+			const item = createTextItem(
+				{
+					...this.tools,
+					textColor: st.rgba,
+					textSizePt: st.sizePt,
+					textFontFace: st.fontFace,
+					textBold: st.bold,
+					textItalic: st.italic,
+					textUnderline: st.underline,
+					textStrike: st.strike,
+					textAlign: st.align,
+					textMath: st.math,
+				},
+				st.pos,
+				text,
+				st.width,
+			);
+			const edit: XNoteEdit = {
+				type: "addItems",
+				pageIndex: st.pageIndex,
+				items: [{ index: page.items.length, item }],
+				label: item.math ? "Add LaTeX formula" : "Add text box",
+			};
+			applyEdit(this.doc.manifest, edit);
+			if (item.math && item.text.trim()) {
+				try {
+					await this.math.prepare([{ latex: item.text, display: true }], document);
+				} catch {
+					// KaTeX falls back cleanly to raw text on page render.
+				}
+			}
+			await this.renderSinglePage(st.pageIndex);
+			this.options.onEdit(edit);
+			this.announce(item.math ? "LaTeX formula added" : "Text box added");
+			return;
+		}
+
+		// Updating an existing text box: preserve unknown keys; delete stale `flow` only if text changed.
+		if (!text.trim()) {
+			const edit: XNoteEdit = {
+				type: "removeItems",
+				pageIndex: st.pageIndex,
+				removed: [{ index: st.itemIndex, item: st.origItem }],
+			};
+			applyEdit(this.doc.manifest, edit);
+			await this.renderSinglePage(st.pageIndex);
+			this.options.onEdit(edit);
+			this.announce("Text box deleted");
+			return;
+		}
+
+		const updated: TextItem = structuredClone(st.origItem);
+		const textChanged = updated.text !== text;
+		updated.text = text;
+		if (textChanged && "flow" in updated) {
+			delete updated.flow;
+		}
+		updated.point_size = st.sizePt;
+		updated.rgba = [...st.rgba];
+		updated.font_face = st.fontFace;
+		if (st.bold) updated.bold = true;
+		else delete updated.bold;
+		if (st.italic) updated.italic = true;
+		else delete updated.italic;
+		if (st.underline) updated.underline = true;
+		else delete updated.underline;
+		if (st.strike) updated.strike = true;
+		else delete updated.strike;
+		if (st.align !== "left") updated.align = st.align;
+		else delete updated.align;
+		if (st.math) updated.math = true;
+		else delete updated.math;
+
+		const edit: XNoteEdit = {
+			type: "replaceItems",
+			pageIndex: st.pageIndex,
+			prev: [{ index: st.itemIndex, item: st.origItem }],
+			next: [{ index: st.itemIndex, item: updated }],
+			label: updated.math ? "Edit LaTeX formula" : "Edit text box",
+		};
+		applyEdit(this.doc.manifest, edit);
+		if (updated.math && updated.text.trim()) {
+			try {
+				await this.math.prepare([{ latex: updated.text, display: true }], document);
+			} catch {
+				// ignore
+			}
+		}
+		await this.renderSinglePage(st.pageIndex);
+		this.options.onEdit(edit);
+		this.announce("Text box updated");
+	}
+
+	// ── Image Insert & Paste ─────────────────────────────────────────────────
+
+	private handlePaste(e: ClipboardEvent): void {
+		if (!this.doc || isEditableTarget(e.target)) return;
+		const items = e.clipboardData?.items;
+		if (!items) return;
+		for (const item of Array.from(items)) {
+			if (item.type.startsWith("image/")) {
+				const blob = item.getAsFile();
+				if (blob) {
+					e.preventDefault();
+					void this.insertImageBlob(blob);
+					return;
+				}
+			}
+		}
+	}
+
+	private async insertImageBlob(blob: Blob): Promise<void> {
+		if (!this.doc) return;
+		const pageIndex = Math.min(Math.max(0, this.activePageIndex), this.doc.manifest.pages.length - 1);
+		const page = this.doc.manifest.pages[pageIndex];
+		const ref = this.pageRefs[pageIndex];
+		if (!page || !ref) return;
+
+		const bytes = new Uint8Array(await blob.arrayBuffer());
+		const mime = blob.type || "image/png";
+		const ext = imageExtFromMime(mime);
+		const assetName = nextImageAssetName(this.doc.manifest, this.assetUrls.keys(), ext);
+
+		const tempUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+		let natW = 400;
+		let natH = 300;
+		try {
+			const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+				const el = new Image();
+				el.onload = () => resolve(el);
+				el.onerror = () => reject(new Error("Could not decode image."));
+				el.src = tempUrl;
+			});
+			natW = Math.max(1, img.naturalWidth);
+			natH = Math.max(1, img.naturalHeight);
+		} catch (e) {
+			URL.revokeObjectURL(tempUrl);
+			this.options.onNotify("error", `xnotes: ${(e as Error).message}`);
+			return;
+		}
+
+		// Size up to 50% of page width preserving aspect ratio, placed near visible center of active page.
+		const maxW = page.width * 0.5;
+		const maxH = page.height * 0.6;
+		const scale = Math.min(1, maxW / natW, maxH / natH);
+		const w = Math.round(natW * scale);
+		const h = Math.round(natH * scale);
+
+		const viewRect = this.pagesEl.getBoundingClientRect();
+		const canvasRect = ref.canvas.getBoundingClientRect();
+		const centerClientY = Math.max(canvasRect.top + 40, Math.min(canvasRect.bottom - 40, viewRect.top + viewRect.height / 2));
+		const [, cy] = this.pointerToPage(ref.canvas, canvasRect.left + canvasRect.width / 2, centerClientY);
+		const x = Math.round(Math.max(0, Math.min(page.width - w, (page.width - w) / 2)));
+		const y = Math.round(Math.max(0, Math.min(page.height - h, cy - h / 2)));
+
+		this.assetUrls.set(assetName, tempUrl);
+		const imageItem: ImageItem = {
+			kind: "image",
+			asset: assetName,
+			rect: [x, y, w, h],
+			src_w: natW,
+			src_h: natH,
+			angle: 0,
+		};
+		const newIndex = page.items.length;
+		const edit: XNoteEdit = {
+			type: "addItems",
+			pageIndex,
+			items: [{ index: newIndex, item: imageItem }],
+			addedAssets: { [assetName]: bytesToBase64(bytes) },
+			label: "Insert image",
+		};
+		applyEdit(this.doc.manifest, edit);
+		await this.renderSinglePage(pageIndex);
+		this.setTool("select");
+		this.setSelection(pageIndex, [newIndex]);
+		this.options.onEdit(edit);
+		this.announce("Image inserted");
+	}
+
+	// ── Gestures & Pointer Editing ───────────────────────────────────────────
+
 	private setupGestures(): void {
 		this.pagesEl.addEventListener(
 			"wheel",
@@ -837,11 +1868,29 @@ export class XNoteViewer {
 	}
 
 	private setupPointerEditing(): void {
+		this.pagesEl.addEventListener("dblclick", (e: MouseEvent) => {
+			if (!this.doc) return;
+			if (this.tools.activeTool !== "select" && this.tools.activeTool !== "text") return;
+			const target = e.target as HTMLElement | null;
+			const pageWrap = target?.closest<HTMLElement>(".xnote-page");
+			if (!pageWrap) return;
+			const pageIndex = Number(pageWrap.dataset.pageIndex);
+			const ref = this.pageRefs[pageIndex];
+			const page = this.doc.manifest.pages[pageIndex];
+			if (!ref || !page) return;
+			const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+			const idx = findTopmostItemAt(page.items, x, y, 8);
+			const hit = idx >= 0 ? page.items[idx] : null;
+			if (hit && hit.kind === "text" && !hit.locked) {
+				e.preventDefault();
+				this.openTextEditor(pageIndex, hit.pos, idx, hit);
+			}
+		});
+
 		this.pagesEl.addEventListener("pointerdown", (e: PointerEvent) => {
 			if (!this.doc) return;
 			this.lastPointerPos = { clientX: e.clientX, clientY: e.clientY };
 
-			// Ignore non-primary mouse buttons (allow middle-click pan or stylus tail eraser).
 			const isTailEraser = e.pointerType === "pen" && (e.button === 5 || (e.buttons & 32) !== 0);
 			if (e.pointerType === "mouse" && e.button !== 0 && e.button !== 1) return;
 
@@ -864,8 +1913,77 @@ export class XNoteViewer {
 			}
 
 			const target = e.target as HTMLElement | null;
+
+			// Handle resize handle drag on active selection box
+			const handleEl = target?.closest<HTMLElement>(".xnote-handle");
+			if (handleEl && this.selection && this.tools.activeTool === "select") {
+				const dir = handleEl.dataset.handle as HandleDir;
+				const { pageIndex, indices } = this.selection;
+				const ref = this.pageRefs[pageIndex];
+				const page = this.doc.manifest.pages[pageIndex];
+				const origBounds = page ? unionBounds(page.items, indices) : null;
+				if (ref && page && origBounds) {
+					const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+					const origItems = Array.from(indices)
+						.map((index) => ({ index, item: structuredClone(page.items[index]) }))
+						.filter((it) => it.item !== undefined);
+					this.pagesEl.setPointerCapture?.(e.pointerId);
+					e.preventDefault();
+					this.activeGesture = {
+						mode: "resize",
+						pointerId: e.pointerId,
+						pageIndex,
+						handle: dir,
+						startX: x,
+						startY: y,
+						origBounds,
+						curBounds: { ...origBounds },
+						origItems,
+						lastItems: origItems,
+						rafId: null,
+					};
+					void this.renderSinglePage(pageIndex, indices);
+					this.scheduleTransformRender(this.activeGesture);
+					return;
+				}
+			}
+
+			// Handle drag inside selection box to move
+			if (target?.closest(".xnote-selection-box") && this.selection && this.tools.activeTool === "select") {
+				const { pageIndex, indices } = this.selection;
+				const ref = this.pageRefs[pageIndex];
+				const page = this.doc.manifest.pages[pageIndex];
+				const origBounds = page ? unionBounds(page.items, indices) : null;
+				if (ref && page && origBounds) {
+					const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+					const origItems = Array.from(indices)
+						.map((index) => ({ index, item: structuredClone(page.items[index]) }))
+						.filter((it) => it.item !== undefined);
+					this.pagesEl.setPointerCapture?.(e.pointerId);
+					e.preventDefault();
+					this.activeGesture = {
+						mode: "move",
+						pointerId: e.pointerId,
+						pageIndex,
+						startX: x,
+						startY: y,
+						origBounds,
+						curBounds: { ...origBounds },
+						origItems,
+						lastItems: origItems,
+						rafId: null,
+					};
+					void this.renderSinglePage(pageIndex, indices);
+					this.scheduleTransformRender(this.activeGesture);
+					return;
+				}
+			}
+
 			const pageWrap = target?.closest<HTMLElement>(".xnote-page");
-			if (!pageWrap) return;
+			if (!pageWrap) {
+				if (this.tools.activeTool === "select") this.clearSelection();
+				return;
+			}
 			const pageIndex = Number(pageWrap.dataset.pageIndex);
 			const ref = this.pageRefs[pageIndex];
 			const page = this.doc.manifest.pages[pageIndex];
@@ -876,22 +1994,126 @@ export class XNoteViewer {
 
 			const effectiveTool: EditorTool = isTailEraser ? "eraser" : this.tools.activeTool;
 			this.cancelActiveGesture();
+			const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+
+			if (effectiveTool === "text") {
+				e.preventDefault();
+				const hitIdx = findTopmostItemAt(page.items, x, y, 8);
+				const hitItem = hitIdx >= 0 ? page.items[hitIdx] : null;
+				if (hitItem && hitItem.kind === "text" && !hitItem.locked) {
+					this.openTextEditor(pageIndex, hitItem.pos, hitIdx, hitItem);
+				} else {
+					this.openTextEditor(pageIndex, [x, y], null, null);
+				}
+				return;
+			}
+
+			if (effectiveTool === "select") {
+				e.preventDefault();
+				const hitIdx = findTopmostItemAt(page.items, x, y, 8);
+				if (hitIdx >= 0) {
+					if (e.shiftKey && this.selection && this.selection.pageIndex === pageIndex) {
+						const nextSet = new Set(this.selection.indices);
+						if (nextSet.has(hitIdx)) nextSet.delete(hitIdx);
+						else nextSet.add(hitIdx);
+						this.setSelection(pageIndex, nextSet);
+					} else if (!this.selection || this.selection.pageIndex !== pageIndex || !this.selection.indices.has(hitIdx)) {
+						this.setSelection(pageIndex, [hitIdx]);
+					}
+					if (this.selection && this.selection.indices.has(hitIdx)) {
+						const origBounds = unionBounds(page.items, this.selection.indices);
+						if (origBounds) {
+							const origItems = Array.from(this.selection.indices)
+								.map((index) => ({ index, item: structuredClone(page.items[index]) }))
+								.filter((it) => it.item !== undefined);
+							this.pagesEl.setPointerCapture?.(e.pointerId);
+							this.activeGesture = {
+								mode: "move",
+								pointerId: e.pointerId,
+								pageIndex,
+								startX: x,
+								startY: y,
+								origBounds,
+								curBounds: { ...origBounds },
+								origItems,
+								lastItems: origItems,
+								rafId: null,
+							};
+							void this.renderSinglePage(pageIndex, this.selection.indices);
+							this.scheduleTransformRender(this.activeGesture);
+						}
+					}
+					return;
+				}
+				// Start marquee selection
+				if (!e.shiftKey) this.clearSelection();
+				const mq = document.createElement("div");
+				mq.className = "xnote-marquee";
+				ref.wrap.appendChild(mq);
+				this.pagesEl.setPointerCapture?.(e.pointerId);
+				this.activeGesture = {
+					mode: "marquee",
+					pointerId: e.pointerId,
+					pageIndex,
+					startX: x,
+					startY: y,
+					curX: x,
+					curY: y,
+					additive: e.shiftKey,
+					el: mq,
+				};
+				return;
+			}
+
 			this.pagesEl.setPointerCapture?.(e.pointerId);
 			e.preventDefault();
 
-			const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
-
 			if (effectiveTool === "eraser") {
-				const gesture: ActiveEraseGesture = {
-					mode: "erase",
+				this.positionEraserCursor(e.clientX, e.clientY);
+				if (this.tools.eraseMode === "area") {
+					const gesture: ActiveAreaEraseGesture = {
+						mode: "areaErase",
+						pointerId: e.pointerId,
+						pageIndex,
+						prevItems: structuredClone(page.items),
+						workingItems: structuredClone(page.items),
+						dirty: false,
+						tempFromTail: isTailEraser,
+						renderRaf: null,
+					};
+					this.activeGesture = gesture;
+					this.areaEraseAt(gesture, x, y);
+				} else {
+					const gesture: ActiveEraseGesture = {
+						mode: "erase",
+						pointerId: e.pointerId,
+						pageIndex,
+						erased: new Set(),
+						tempFromTail: isTailEraser,
+					};
+					this.activeGesture = gesture;
+					this.sweepEraseAt(gesture, page.items, x, y);
+				}
+				return;
+			}
+
+			if (effectiveTool === "shape") {
+				ref.wetCanvas.width = ref.canvas.width;
+				ref.wetCanvas.height = ref.canvas.height;
+				ref.wetCanvas.style.mixBlendMode = "";
+				const gesture: ActiveShapeGesture = {
+					mode: "shape",
 					pointerId: e.pointerId,
 					pageIndex,
-					erased: new Set(),
-					tempFromTail: isTailEraser,
+					startX: x,
+					startY: y,
+					curX: x,
+					curY: y,
+					shift: e.shiftKey,
+					rafId: null,
 				};
 				this.activeGesture = gesture;
-				this.positionEraserCursor(e.clientX, e.clientY);
-				this.sweepEraseAt(gesture, page.items, x, y);
+				this.scheduleShapeRender(gesture);
 				return;
 			}
 
@@ -958,6 +2180,99 @@ export class XNoteViewer {
 				return;
 			}
 
+			if (g.mode === "areaErase") {
+				this.positionEraserCursor(e.clientX, e.clientY);
+				for (const ev of batch) {
+					const [x, y] = this.pointerToPage(ref.canvas, ev.clientX, ev.clientY);
+					this.areaEraseAt(g, x, y);
+				}
+				return;
+			}
+
+			if (g.mode === "shape") {
+				const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+				g.curX = x;
+				g.curY = y;
+				g.shift = e.shiftKey;
+				this.scheduleShapeRender(g);
+				return;
+			}
+
+			if (g.mode === "marquee") {
+				const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+				g.curX = x;
+				g.curY = y;
+				const left = Math.min(g.startX, g.curX);
+				const top = Math.min(g.startY, g.curY);
+				const w = Math.abs(g.curX - g.startX);
+				const h = Math.abs(g.curY - g.startY);
+				g.el.style.left = `${left * this.zoom}px`;
+				g.el.style.top = `${top * this.zoom}px`;
+				g.el.style.width = `${w * this.zoom}px`;
+				g.el.style.height = `${h * this.zoom}px`;
+				return;
+			}
+
+			if (g.mode === "move" || g.mode === "resize") {
+				const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+				const dx = x - g.startX;
+				const dy = y - g.startY;
+				if (g.mode === "move") {
+					g.curBounds = {
+						x: g.origBounds.x + dx,
+						y: g.origBounds.y + dy,
+						w: g.origBounds.w,
+						h: g.origBounds.h,
+					};
+					g.lastItems = g.origItems.map(({ index, item }) => ({ index, item: translateItem(item, dx, dy) }));
+				} else {
+					const b = g.origBounds;
+					let nx = b.x;
+					let ny = b.y;
+					let nw = b.w;
+					let nh = b.h;
+					const dir = g.handle ?? "se";
+					if (dir.includes("e")) nw = b.w + dx;
+					if (dir.includes("w")) {
+						nx = b.x + dx;
+						nw = b.w - dx;
+					}
+					if (dir.includes("s")) nh = b.h + dy;
+					if (dir.includes("n")) {
+						ny = b.y + dy;
+						nh = b.h - dy;
+					}
+					if (e.shiftKey && dir.length === 2 && b.h > 0) {
+						const aspect = b.w / b.h;
+						if (Math.abs(nw) / Math.max(1, b.w) >= Math.abs(nh) / Math.max(1, b.h)) {
+							const targetH = Math.abs(nw) / aspect;
+							if (dir.includes("n")) ny = b.y + b.h - targetH;
+							nh = targetH;
+						} else {
+							const targetW = Math.abs(nh) * aspect;
+							if (dir.includes("w")) nx = b.x + b.w - targetW;
+							nw = targetW;
+						}
+					}
+					if (nw < 8) {
+						if (dir.includes("w")) nx = b.x + b.w - 8;
+						nw = 8;
+					}
+					if (nh < 8) {
+						if (dir.includes("n")) ny = b.y + b.h - 8;
+						nh = 8;
+					}
+					g.curBounds = { x: nx, y: ny, w: nw, h: nh };
+					g.lastItems = g.origItems.map(({ index, item }) => ({
+						index,
+						item: scaleItem(item, g.origBounds, g.curBounds),
+					}));
+				}
+				this.updateSelectionBoxBounds(g.curBounds);
+				this.scheduleTransformRender(g);
+				return;
+			}
+
 			if (g.mode === "draw") {
 				for (const ev of batch) {
 					const [x, y] = this.pointerToPage(ref.canvas, ev.clientX, ev.clientY);
@@ -985,9 +2300,7 @@ export class XNoteViewer {
 			}
 
 			if (g.mode === "erase") {
-				if (g.tempFromTail && this.tools.activeTool !== "eraser") {
-					this.eraserCursor.hidden = true;
-				}
+				if (g.tempFromTail && this.tools.activeTool !== "eraser") this.eraserCursor.hidden = true;
 				const page = this.doc?.manifest.pages[g.pageIndex];
 				if (!cancelled && page && g.erased.size > 0) {
 					const indices = Array.from(g.erased).sort((a, b) => a - b);
@@ -1004,6 +2317,109 @@ export class XNoteViewer {
 				} else if (cancelled && g.erased.size > 0) {
 					void this.renderSinglePage(g.pageIndex);
 				}
+				return;
+			}
+
+			if (g.mode === "areaErase") {
+				if (g.renderRaf !== null) cancelAnimationFrame(g.renderRaf);
+				if (g.tempFromTail && this.tools.activeTool !== "eraser") this.eraserCursor.hidden = true;
+				if (!this.doc) return;
+				if (cancelled || !g.dirty) {
+					void this.renderSinglePage(g.pageIndex);
+					return;
+				}
+				const edit: XNoteEdit = {
+					type: "replacePageItems",
+					pageIndex: g.pageIndex,
+					prevItems: g.prevItems,
+					nextItems: g.workingItems,
+					label: "Area erase",
+				};
+				applyEdit(this.doc.manifest, edit);
+				void this.renderSinglePage(g.pageIndex);
+				this.options.onEdit(edit);
+				this.announce("Erased part of stroke");
+				return;
+			}
+
+			if (g.mode === "shape") {
+				if (g.rafId !== null) cancelAnimationFrame(g.rafId);
+				const ref = this.pageRefs[g.pageIndex];
+				if (ref) {
+					ref.wetCanvas.width = 0;
+					ref.wetCanvas.height = 0;
+				}
+				if (cancelled || !this.doc) return;
+				if (Math.hypot(g.curX - g.startX, g.curY - g.startY) < 3) return;
+				const page = this.doc.manifest.pages[g.pageIndex];
+				if (!page) return;
+				const shapeItem = createShapeItem(this.tools, [g.startX, g.startY], [g.curX, g.curY], g.shift);
+				const edit: XNoteEdit = {
+					type: "addItems",
+					pageIndex: g.pageIndex,
+					items: [{ index: page.items.length, item: shapeItem }],
+					label: "Add shape",
+				};
+				applyEdit(this.doc.manifest, edit);
+				this.appendShapeToPage(g.pageIndex, shapeItem);
+				this.options.onEdit(edit);
+				this.announce("Shape added");
+				return;
+			}
+
+			if (g.mode === "marquee") {
+				g.el.remove();
+				if (cancelled || !this.doc) return;
+				const page = this.doc.manifest.pages[g.pageIndex];
+				if (!page) return;
+				const rect: Bounds = {
+					x: Math.min(g.startX, g.curX),
+					y: Math.min(g.startY, g.curY),
+					w: Math.abs(g.curX - g.startX),
+					h: Math.abs(g.curY - g.startY),
+				};
+				if (rect.w < 3 && rect.h < 3) return;
+				const nextIndices = g.additive && this.selection?.pageIndex === g.pageIndex ? new Set(this.selection.indices) : new Set<number>();
+				for (let i = 0; i < page.items.length; i++) {
+					if (itemIntersectsRect(page.items[i], rect)) nextIndices.add(i);
+				}
+				this.setSelection(g.pageIndex, nextIndices);
+				return;
+			}
+
+			if (g.mode === "move" || g.mode === "resize") {
+				if (g.rafId !== null) cancelAnimationFrame(g.rafId);
+				const ref = this.pageRefs[g.pageIndex];
+				if (ref) {
+					ref.wetCanvas.width = 0;
+					ref.wetCanvas.height = 0;
+				}
+				if (cancelled || !this.doc) {
+					void this.renderSinglePage(g.pageIndex);
+					this.renderSelectionOverlay();
+					return;
+				}
+				const changed =
+					Math.abs(g.curBounds.x - g.origBounds.x) > 0.25 ||
+					Math.abs(g.curBounds.y - g.origBounds.y) > 0.25 ||
+					Math.abs(g.curBounds.w - g.origBounds.w) > 0.25 ||
+					Math.abs(g.curBounds.h - g.origBounds.h) > 0.25;
+				if (!changed) {
+					void this.renderSinglePage(g.pageIndex);
+					this.renderSelectionOverlay();
+					return;
+				}
+				const edit: XNoteEdit = {
+					type: "replaceItems",
+					pageIndex: g.pageIndex,
+					prev: g.origItems,
+					next: g.lastItems,
+					label: g.mode === "move" ? "Move items" : "Resize items",
+				};
+				applyEdit(this.doc.manifest, edit);
+				void this.renderSinglePage(g.pageIndex);
+				this.renderSelectionOverlay();
+				this.options.onEdit(edit);
 				return;
 			}
 
@@ -1058,7 +2474,7 @@ export class XNoteViewer {
 		this.activeGesture = null;
 		if (g.mode === "pan") {
 			this.pagesEl.classList.remove("is-panning");
-		} else if (g.mode === "draw") {
+		} else if (g.mode === "draw" || g.mode === "shape" || g.mode === "move" || g.mode === "resize") {
 			if (g.rafId !== null) cancelAnimationFrame(g.rafId);
 			const ref = this.pageRefs[g.pageIndex];
 			if (ref) {
@@ -1066,7 +2482,16 @@ export class XNoteViewer {
 				ref.wetCanvas.height = 0;
 				ref.wetCanvas.style.mixBlendMode = "";
 			}
+			if (g.mode === "move" || g.mode === "resize") {
+				void this.renderSinglePage(g.pageIndex);
+				this.renderSelectionOverlay();
+			}
+		} else if (g.mode === "marquee") {
+			g.el.remove();
 		} else if (g.mode === "erase" && g.erased.size > 0) {
+			void this.renderSinglePage(g.pageIndex);
+		} else if (g.mode === "areaErase") {
+			if (g.renderRaf !== null) cancelAnimationFrame(g.renderRaf);
 			void this.renderSinglePage(g.pageIndex);
 		}
 	}
@@ -1088,11 +2513,83 @@ export class XNoteViewer {
 		});
 	}
 
+	private scheduleShapeRender(g: ActiveShapeGesture): void {
+		if (g.rafId !== null) return;
+		g.rafId = requestAnimationFrame(() => {
+			g.rafId = null;
+			const ref = this.pageRefs[g.pageIndex];
+			const page = this.doc?.manifest.pages[g.pageIndex];
+			if (!ref || !page || ref.wetCanvas.width === 0) return;
+			const ctx = ref.wetCanvas.getContext("2d");
+			if (!ctx) return;
+			const scale = this.effectiveScale();
+			ctx.setTransform(scale, 0, 0, scale, 0, 0);
+			ctx.clearRect(0, 0, page.width, page.height);
+			renderShape(ctx, createShapeItem(this.tools, [g.startX, g.startY], [g.curX, g.curY], g.shift));
+		});
+	}
+
+	private scheduleTransformRender(g: ActiveTransformGesture): void {
+		if (g.rafId !== null) return;
+		g.rafId = requestAnimationFrame(() => {
+			g.rafId = null;
+			const ref = this.pageRefs[g.pageIndex];
+			const page = this.doc?.manifest.pages[g.pageIndex];
+			if (!ref || !page) return;
+			if (ref.wetCanvas.width !== ref.canvas.width || ref.wetCanvas.height !== ref.canvas.height) {
+				ref.wetCanvas.width = ref.canvas.width;
+				ref.wetCanvas.height = ref.canvas.height;
+			}
+			const ctx = ref.wetCanvas.getContext("2d");
+			if (!ctx) return;
+			const scale = this.effectiveScale();
+			ctx.setTransform(scale, 0, 0, scale, 0, 0);
+			ctx.clearRect(0, 0, page.width, page.height);
+			for (const { item } of g.lastItems) {
+				if (item.kind === "stroke") {
+					renderStroke(ctx, item, true, false);
+				} else if (item.kind === "shape") {
+					renderShape(ctx, item);
+				}
+			}
+		});
+	}
+
 	private sweepEraseAt(g: ActiveEraseGesture, items: Item[], x: number, y: number): void {
 		const hits = findHitStrokeIndices(items, x, y, this.tools.eraserRadius, g.erased);
 		if (hits.length === 0) return;
 		for (const idx of hits) g.erased.add(idx);
 		void this.renderSinglePage(g.pageIndex, g.erased);
+	}
+
+	private areaEraseAt(g: ActiveAreaEraseGesture, x: number, y: number): void {
+		let changed = false;
+		const nextItems: Item[] = [];
+		for (const item of g.workingItems) {
+			if (item.kind !== "stroke") {
+				nextItems.push(item);
+				continue;
+			}
+			const frags = eraseStrokeByCircle(item, x, y, this.tools.eraserRadius);
+			if (frags === null) {
+				nextItems.push(item);
+			} else {
+				changed = true;
+				for (const f of frags) nextItems.push(f);
+			}
+		}
+		if (!changed) return;
+		g.workingItems = nextItems;
+		g.dirty = true;
+		if (g.renderRaf === null) {
+			g.renderRaf = requestAnimationFrame(() => {
+				g.renderRaf = null;
+				if (!this.doc) return;
+				const origPage = this.doc.manifest.pages[g.pageIndex];
+				if (!origPage) return;
+				void this.renderPageWithItems(g.pageIndex, g.workingItems);
+			});
+		}
 	}
 
 	private setupKeyboard(): void {
@@ -1120,12 +2617,49 @@ export class XNoteViewer {
 				} else if (!inInput && e.key.toLowerCase() === "y") {
 					e.preventDefault();
 					if (this.canRedo) this.options.onRedo();
+				} else if (!inInput && e.key.toLowerCase() === "d" && this.selection) {
+					e.preventDefault();
+					this.duplicateSelection();
 				}
 				// Never intercept Ctrl/Cmd+S so VS Code handles Save natively.
 				return;
 			}
 
 			if (inInput) return;
+
+			if (this.selection) {
+				if (e.key === "Delete" || e.key === "Backspace") {
+					e.preventDefault();
+					this.deleteSelection();
+					return;
+				}
+				if (e.key === "Escape") {
+					e.preventDefault();
+					this.clearSelection();
+					return;
+				}
+				const step = e.shiftKey ? 16 : 2;
+				if (e.key === "ArrowLeft") {
+					e.preventDefault();
+					this.nudgeSelection(-step, 0);
+					return;
+				}
+				if (e.key === "ArrowRight") {
+					e.preventDefault();
+					this.nudgeSelection(step, 0);
+					return;
+				}
+				if (e.key === "ArrowUp") {
+					e.preventDefault();
+					this.nudgeSelection(0, -step);
+					return;
+				}
+				if (e.key === "ArrowDown") {
+					e.preventDefault();
+					this.nudgeSelection(0, step);
+					return;
+				}
+			}
 
 			if (e.code === "Space" && !e.repeat && this.tools.activeTool !== "hand") {
 				e.preventDefault();
@@ -1136,9 +2670,12 @@ export class XNoteViewer {
 
 			const k = e.key.toLowerCase();
 			if (k === "v" || k === "1") this.setTool("hand");
-			else if (k === "p" || k === "2") this.setTool("pen");
-			else if (k === "h" || k === "3") this.setTool("highlighter");
-			else if (k === "e" || k === "4") this.setTool("eraser");
+			else if (k === "a" || k === "2") this.setTool("select");
+			else if (k === "p" || k === "3") this.setTool("pen");
+			else if (k === "h" || k === "4") this.setTool("highlighter");
+			else if (k === "e" || k === "5") this.setTool("eraser");
+			else if (k === "s" || k === "6") this.setTool("shape");
+			else if (k === "t" || k === "7") this.setTool("text");
 		});
 
 		window.addEventListener("keyup", (e: KeyboardEvent) => {
@@ -1158,6 +2695,7 @@ export class XNoteViewer {
 
 	private addPage(): void {
 		if (!this.doc) return;
+		this.clearSelection();
 		const insertAt = Math.min(this.activePageIndex + 1, this.doc.manifest.pages.length);
 		const page = createBlankPage(this.doc.manifest);
 		const prevBookmarks = this.doc.manifest.bookmarks ? structuredClone(this.doc.manifest.bookmarks) : undefined;
@@ -1172,6 +2710,7 @@ export class XNoteViewer {
 
 	private deleteCurrentPage(): void {
 		if (!this.doc || this.doc.manifest.pages.length <= 1) return;
+		this.clearSelection();
 		const deleteAt = Math.min(Math.max(0, this.activePageIndex), this.doc.manifest.pages.length - 1);
 		const page = structuredClone(this.doc.manifest.pages[deleteAt]);
 		const prevBookmarks = this.doc.manifest.bookmarks ? structuredClone(this.doc.manifest.bookmarks) : undefined;
@@ -1222,11 +2761,49 @@ export class XNoteViewer {
 		this.setHistoryState(canUndo, canRedo);
 		if (!this.doc) return;
 		this.cancelActiveGesture();
+		if (this.activeTextEdit) this.cancelTextEdit();
+		this.clearSelection();
 
 		if (direction === "undo") revertEdit(this.doc.manifest, edit);
 		else applyEdit(this.doc.manifest, edit);
 
-		if (edit.type === "addStroke" || edit.type === "removeItems") {
+		// Keep webview Blob URLs synced when undoing/redoing inserted images.
+		if (edit.type === "addItems" && edit.addedAssets) {
+			for (const [name, b64] of Object.entries(edit.addedAssets)) {
+				if (direction === "redo") {
+					if (!this.assetUrls.has(name)) {
+						const ext = name.split(".").pop()?.toLowerCase() ?? "png";
+						const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : `image/${ext}`;
+						this.assetUrls.set(name, URL.createObjectURL(new Blob([base64ToBytes(b64).slice()], { type: mime })));
+					}
+				}
+			}
+		}
+
+		if (
+			edit.type === "addStroke" ||
+			edit.type === "removeItems" ||
+			edit.type === "addItems" ||
+			edit.type === "replaceItems" ||
+			edit.type === "replacePageItems"
+		) {
+			// Ensure any newly restored LaTeX formulas are measured before re-rendering.
+			const page = this.doc.manifest.pages[edit.pageIndex];
+			if (page) {
+				const formulas: { latex: string; display: boolean }[] = [];
+				for (const item of page.items) {
+					if (item.kind === "text" && item.math && item.text) {
+						formulas.push({ latex: item.text, display: true });
+					}
+				}
+				if (formulas.length > 0) {
+					try {
+						await this.math.prepare(formulas, document);
+					} catch {
+						// ignore
+					}
+				}
+			}
 			await this.renderSinglePage(edit.pageIndex);
 		} else if (edit.type === "addPage") {
 			const isAdd = direction === "redo";
@@ -1285,6 +2862,8 @@ export class XNoteViewer {
 	): Promise<void> {
 		const seq = ++this.loadSeq;
 		this.cancelActiveGesture();
+		if (this.activeTextEdit) this.cancelTextEdit();
+		this.clearSelection();
 		this.renderScale = Math.min(3, Math.max(1, renderScale || 1));
 		this.setHistoryState(canUndo, canRedo);
 		this.revokeAssets();
@@ -1307,6 +2886,8 @@ export class XNoteViewer {
 	async load(data: ArrayBuffer, renderScale: number): Promise<void> {
 		const seq = ++this.loadSeq;
 		this.cancelActiveGesture();
+		if (this.activeTextEdit) this.cancelTextEdit();
+		this.clearSelection();
 		this.renderScale = Math.min(3, Math.max(1, renderScale || 1));
 		this.setHistoryState(false, false);
 		this.revokeAssets();
@@ -1332,6 +2913,8 @@ export class XNoteViewer {
 		this.useDarkPalette = isDarkPageColor(firstPageColor);
 		if (this.useDarkPalette && sameRgb(this.tools.penColor, [26, 23, 38, 255])) {
 			this.tools.penColor = [...INK_PALETTE_DARK[1]];
+			this.tools.shapeColor = [...INK_PALETTE_DARK[1]];
+			this.tools.textColor = [...INK_PALETTE_DARK[1]];
 		}
 		this.syncStyleUi();
 
@@ -1371,7 +2954,6 @@ export class XNoteViewer {
 		await this.renderAll(seq, false);
 	}
 
-	// Typeset every formula, then lay the flowing text across the pages against those sizes.
 	private async layoutText(seq: number): Promise<void> {
 		this.flowPages = null;
 		if (!this.doc) return;
@@ -1437,6 +3019,50 @@ export class XNoteViewer {
 		ctx.setTransform(scale, 0, 0, scale, 0, 0);
 		renderStroke(ctx, stroke, true, false);
 		ctx.restore();
+	}
+
+	private appendShapeToPage(pageIndex: number, shape: ShapeItem): void {
+		const ref = this.pageRefs[pageIndex];
+		if (!ref) return;
+		const ctx = ref.canvas.getContext("2d");
+		if (!ctx) return;
+		const scale = this.effectiveScale();
+		ctx.save();
+		ctx.setTransform(scale, 0, 0, scale, 0, 0);
+		renderShape(ctx, shape);
+		ctx.restore();
+	}
+
+	private async renderPageWithItems(pageIndex: number, items: Item[]): Promise<void> {
+		if (!this.doc) return;
+		const page = this.doc.manifest.pages[pageIndex];
+		const ref = this.pageRefs[pageIndex];
+		if (!page || !ref) return;
+		const { manifest } = this.doc;
+		const scale = this.effectiveScale();
+		const flowPage = this.flowPages?.[pageIndex];
+		const text = this.doc.flow && flowPage ? { flow: this.doc.flow, page: flowPage } : null;
+		const virtualPage = { ...page, items };
+		try {
+			const formulas = await renderPage(
+				ref.canvas,
+				virtualPage,
+				manifest.style,
+				manifest.writer ?? 0,
+				this.assetUrls,
+				scale,
+				this.pdf,
+				text,
+				this.math,
+			);
+			ref.mathLayer.replaceChildren();
+			for (const f of formulas) this.math.mount(ref.mathLayer, f);
+		} catch (e) {
+			const err = document.createElement("div");
+			err.className = "xnote-error";
+			err.textContent = `Failed to render page ${pageIndex + 1}: ${(e as Error).message}`;
+			ref.wrap.replaceChildren(err);
+		}
 	}
 
 	private async renderSinglePage(pageIndex: number, skipItems?: ReadonlySet<number>): Promise<void> {
@@ -1524,6 +3150,7 @@ export class XNoteViewer {
 		this.pagesEl.replaceChildren(fragment);
 		this.updatePageControls();
 		this.applyZoom();
+		this.renderSelectionOverlay();
 		if (!resetFit) {
 			this.pagesEl.scrollLeft = prevLeft;
 			this.pagesEl.scrollTop = prevTop;
@@ -1541,7 +3168,6 @@ export class XNoteViewer {
 		this.applyZoom();
 	}
 
-	// Zoom is applied purely via CSS width so re-rendering is not needed on zoom.
 	private applyZoom(): void {
 		if (this.fit) {
 			const first = this.pageRefs[0]?.canvas;
@@ -1559,6 +3185,12 @@ export class XNoteViewer {
 		}
 		this.zoomLabel.textContent = `${Math.round(this.zoom * 100)}%`;
 		this.updateEraserCursorSize();
+		if (this.selection) this.renderSelectionOverlay();
+		if (this.activeTextEdit) {
+			this.activeTextEdit.wrapEl.style.left = `${this.activeTextEdit.pos[0] * this.zoom}px`;
+			this.activeTextEdit.wrapEl.style.top = `${this.activeTextEdit.pos[1] * this.zoom}px`;
+			this.activeTextEdit.wrapEl.style.width = `${Math.max(180, this.activeTextEdit.width * this.zoom)}px`;
+		}
 	}
 
 	showError(msg: string): void {
@@ -1567,6 +3199,7 @@ export class XNoteViewer {
 		err.textContent = msg;
 		this.pagesEl.replaceChildren(err);
 		this.pageRefs = [];
+		this.clearSelection();
 		this.updatePageControls();
 		this.options.onNotify("error", `xnotes: ${msg}`);
 	}
@@ -1581,6 +3214,7 @@ export class XNoteViewer {
 
 	dispose(): void {
 		this.cancelActiveGesture();
+		if (this.activeTextEdit) this.cancelTextEdit();
 		if (this.scrollRaf !== null) {
 			cancelAnimationFrame(this.scrollRaf);
 			this.scrollRaf = null;

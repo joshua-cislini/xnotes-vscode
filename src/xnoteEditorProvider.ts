@@ -8,12 +8,27 @@ import {
 	type XNoteArchive,
 } from "./core/archive.ts";
 import { applyEdit, editLabel, revertEdit, type XNoteEdit } from "./core/edits.ts";
+import type { Manifest } from "./core/manifestTypes.ts";
 
 const CONFIG_SECTION = "xnotes";
 const RENDER_SCALE_KEY = "renderScale";
 const RELOAD_DEBOUNCE_MS = 250;
 const SELF_WRITE_SUPPRESS_MS = 1000;
 const DIRTY_WARN_COOLDOWN_MS = 10000;
+
+function isAssetReferenced(manifest: Manifest, assetName: string): boolean {
+	const norm = assetName.replace(/\\/g, "/");
+	if (manifest.has_pdf && norm === "assets/source.pdf") return true;
+	for (const page of manifest.pages) {
+		if (!Array.isArray(page.items)) continue;
+		for (const item of page.items) {
+			if (item && item.kind === "image" && typeof item.asset === "string") {
+				if (item.asset.replace(/\\/g, "/") === norm) return true;
+			}
+		}
+	}
+	return false;
+}
 
 export class XNoteCustomDocument implements vscode.CustomDocument {
 	readonly uri: vscode.Uri;
@@ -61,8 +76,26 @@ export class XNoteCustomDocument implements vscode.CustomDocument {
 		return this._inFlightSaves > 0 || Date.now() < this._suppressWatcherUntil;
 	}
 
+	private addAssetsFromEdit(edit: XNoteEdit): void {
+		if (edit.type !== "addItems" || !edit.addedAssets) return;
+		for (const [name, b64] of Object.entries(edit.addedAssets)) {
+			if (typeof b64 !== "string") continue;
+			this._archive.entries.set(name, new Uint8Array(Buffer.from(b64, "base64")));
+		}
+	}
+
+	private pruneAssetsFromEdit(edit: XNoteEdit): void {
+		if (edit.type !== "addItems" || !edit.addedAssets) return;
+		for (const name of Object.keys(edit.addedAssets)) {
+			if (!isAssetReferenced(this._archive.manifest, name)) {
+				this._archive.entries.delete(name);
+			}
+		}
+	}
+
 	applyNewEdit(edit: XNoteEdit): void {
 		applyEdit(this._archive.manifest, edit);
+		this.addAssetsFromEdit(edit);
 		this._edits.length = this._cursor;
 		this._edits.push(edit);
 		this._cursor++;
@@ -74,11 +107,13 @@ export class XNoteCustomDocument implements vscode.CustomDocument {
 
 	undoEdit(edit: XNoteEdit): void {
 		revertEdit(this._archive.manifest, edit);
+		this.pruneAssetsFromEdit(edit);
 		this._cursor = Math.max(0, this._cursor - 1);
 	}
 
 	redoEdit(edit: XNoteEdit): void {
 		applyEdit(this._archive.manifest, edit);
+		this.addAssetsFromEdit(edit);
 		this._cursor = Math.min(this._edits.length, this._cursor + 1);
 	}
 
@@ -153,6 +188,12 @@ function isValidEdit(v: unknown): v is XNoteEdit {
 			return typeof e.itemIndex === "number" && Boolean(e.stroke && typeof e.stroke === "object");
 		case "removeItems":
 			return Array.isArray(e.removed);
+		case "addItems":
+			return Array.isArray(e.items);
+		case "replaceItems":
+			return Array.isArray(e.prev) && Array.isArray(e.next);
+		case "replacePageItems":
+			return Array.isArray(e.prevItems) && Array.isArray(e.nextItems);
 		case "addPage":
 		case "deletePage":
 			return Boolean(e.page && typeof e.page === "object");
