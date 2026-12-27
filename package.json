@@ -1,7 +1,7 @@
 {
   "name": "xnotes-vscode",
-  "displayName": "xnotes Viewer",
-  "description": "Unofficial community read-only viewer for .xnote and .xnotes handwritten notes from the xnotes Android app (with n-notes flow text, LaTeX math, and PDF backgrounds).",
+  "displayName": "xnotes Editor",
+  "description": "Unofficial community viewer and lossless editor for .xnote and .xnotes handwritten notes from xnotes Android and Sponka (with n-notes flow text, LaTeX math, and PDF backgrounds).",
   "version": "0.1.10",
   "icon": "icon.png",
   "galleryBanner": {
@@ -23,7 +23,8 @@
     "xnote",
     "handwriting",
     "notes",
-    "viewer"
+    "viewer",
+    "editor"
   ],
   "repository": {
     "type": "git",
@@ -39,7 +40,7 @@
     "customEditors": [
       {
         "viewType": "xnotes.viewer",
-        "displayName": "xnotes Viewer",
+        "displayName": "xnotes Editor",
         "selector": [
           {
             "filenamePattern": "*.xnote"

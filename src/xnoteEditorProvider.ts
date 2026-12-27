@@ -1,27 +1,165 @@
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import {
+	collectRenderAssetNames,
+	readXNoteArchive,
+	writeXNoteArchive,
+	type XNoteArchive,
+} from "./core/archive.ts";
+import { applyEdit, editLabel, revertEdit, type XNoteEdit } from "./core/edits.ts";
 
 const CONFIG_SECTION = "xnotes";
 const RENDER_SCALE_KEY = "renderScale";
 const RELOAD_DEBOUNCE_MS = 250;
+const SELF_WRITE_SUPPRESS_MS = 1000;
+const DIRTY_WARN_COOLDOWN_MS = 10000;
 
-class XNoteCustomDocument implements vscode.CustomDocument {
+export class XNoteCustomDocument implements vscode.CustomDocument {
 	readonly uri: vscode.Uri;
+	private _archive: XNoteArchive;
+	private _edits: XNoteEdit[] = [];
+	private _cursor = 0;
+	private _savedCursor = 0;
+	private _inFlightSaves = 0;
+	private _suppressWatcherUntil = 0;
 
-	constructor(uri: vscode.Uri) {
+	private constructor(uri: vscode.Uri, archive: XNoteArchive) {
 		this.uri = uri;
+		this._archive = archive;
+	}
+
+	static async create(uri: vscode.Uri, backupId: string | undefined): Promise<XNoteCustomDocument> {
+		const source = backupId ? vscode.Uri.parse(backupId) : uri;
+		const bytes = await vscode.workspace.fs.readFile(source);
+		const archive = readXNoteArchive(bytes);
+		const doc = new XNoteCustomDocument(uri, archive);
+		if (backupId) {
+			// Restored from hot-exit backup: mark dirty until explicitly saved.
+			doc._savedCursor = -1;
+		}
+		return doc;
+	}
+
+	get archive(): XNoteArchive {
+		return this._archive;
+	}
+
+	get isDirty(): boolean {
+		return this._cursor !== this._savedCursor;
+	}
+
+	get canUndo(): boolean {
+		return this._cursor > 0;
+	}
+
+	get canRedo(): boolean {
+		return this._cursor < this._edits.length;
+	}
+
+	get isSuppressingWatcher(): boolean {
+		return this._inFlightSaves > 0 || Date.now() < this._suppressWatcherUntil;
+	}
+
+	applyNewEdit(edit: XNoteEdit): void {
+		applyEdit(this._archive.manifest, edit);
+		this._edits.length = this._cursor;
+		this._edits.push(edit);
+		this._cursor++;
+		if (this._savedCursor > this._cursor - 1) {
+			// Saved state was on the discarded redo branch.
+			this._savedCursor = -1;
+		}
+	}
+
+	undoEdit(edit: XNoteEdit): void {
+		revertEdit(this._archive.manifest, edit);
+		this._cursor = Math.max(0, this._cursor - 1);
+	}
+
+	redoEdit(edit: XNoteEdit): void {
+		applyEdit(this._archive.manifest, edit);
+		this._cursor = Math.min(this._edits.length, this._cursor + 1);
+	}
+
+	async save(cancellation: vscode.CancellationToken): Promise<void> {
+		const savedAt = this._cursor;
+		await this.saveAs(this.uri, cancellation);
+		if (!cancellation.isCancellationRequested) {
+			this._savedCursor = savedAt;
+		}
+	}
+
+	async saveAs(targetResource: vscode.Uri, cancellation: vscode.CancellationToken): Promise<void> {
+		const bytes = writeXNoteArchive(this._archive);
+		if (cancellation.isCancellationRequested) return;
+		const isSelf = targetResource.toString() === this.uri.toString();
+		if (isSelf) this._inFlightSaves++;
+		try {
+			await vscode.workspace.fs.writeFile(targetResource, bytes);
+		} finally {
+			if (isSelf) {
+				this._inFlightSaves = Math.max(0, this._inFlightSaves - 1);
+				this._suppressWatcherUntil = Date.now() + SELF_WRITE_SUPPRESS_MS;
+			}
+		}
+	}
+
+	async revert(cancellation?: vscode.CancellationToken): Promise<void> {
+		const bytes = await vscode.workspace.fs.readFile(this.uri);
+		if (cancellation?.isCancellationRequested) return;
+		this._archive = readXNoteArchive(bytes);
+		this._edits = [];
+		this._cursor = 0;
+		this._savedCursor = 0;
+	}
+
+	async backup(destination: vscode.Uri, cancellation: vscode.CancellationToken): Promise<vscode.CustomDocumentBackup> {
+		const bytes = writeXNoteArchive(this._archive);
+		if (!cancellation.isCancellationRequested) {
+			await vscode.workspace.fs.writeFile(destination, bytes);
+		}
+		return {
+			id: destination.toString(),
+			delete: async () => {
+				try {
+					await vscode.workspace.fs.delete(destination);
+				} catch {
+					// Ignore cleanup errors for backups that were already removed.
+				}
+			},
+		};
 	}
 
 	dispose(): void {
-		// Nothing to clean up for read-only documents.
+		// Nothing to clean up beyond releasing references.
 	}
 }
 
 type WebviewMessage =
 	| { type: "ready" }
 	| { type: "reload" }
+	| { type: "edit"; edit: XNoteEdit }
+	| { type: "undo" }
+	| { type: "redo" }
 	| { type: "notify"; level?: "warning" | "error"; message?: string };
+
+function isValidEdit(v: unknown): v is XNoteEdit {
+	if (!v || typeof v !== "object") return false;
+	const e = v as Record<string, unknown>;
+	if (typeof e.pageIndex !== "number" || !Number.isInteger(e.pageIndex) || e.pageIndex < 0) return false;
+	switch (e.type) {
+		case "addStroke":
+			return typeof e.itemIndex === "number" && Boolean(e.stroke && typeof e.stroke === "object");
+		case "removeItems":
+			return Array.isArray(e.removed);
+		case "addPage":
+		case "deletePage":
+			return Boolean(e.page && typeof e.page === "object");
+		default:
+			return false;
+	}
+}
 
 function getRenderScale(): number {
 	const raw = vscode.workspace.getConfiguration(CONFIG_SECTION).get<number>(RENDER_SCALE_KEY, 1);
@@ -29,10 +167,16 @@ function getRenderScale(): number {
 	return Math.min(3, Math.max(1, Math.round(raw)));
 }
 
-export class XNoteEditorProvider implements vscode.CustomReadonlyEditorProvider<XNoteCustomDocument> {
+export class XNoteEditorProvider implements vscode.CustomEditorProvider<XNoteCustomDocument> {
 	static readonly viewType = "xnotes.viewer";
 
 	private readonly extensionUri: vscode.Uri;
+	private readonly _onDidChangeCustomDocument = new vscode.EventEmitter<
+		vscode.CustomDocumentEditEvent<XNoteCustomDocument>
+	>();
+	readonly onDidChangeCustomDocument = this._onDidChangeCustomDocument.event;
+
+	private readonly webviews = new Map<XNoteCustomDocument, vscode.Webview>();
 
 	constructor(extensionUri: vscode.Uri) {
 		this.extensionUri = extensionUri;
@@ -48,8 +192,66 @@ export class XNoteEditorProvider implements vscode.CustomReadonlyEditorProvider<
 		});
 	}
 
-	openCustomDocument(uri: vscode.Uri): XNoteCustomDocument {
-		return new XNoteCustomDocument(uri);
+	async openCustomDocument(
+		uri: vscode.Uri,
+		openContext: vscode.CustomDocumentOpenContext,
+		_token: vscode.CancellationToken,
+	): Promise<XNoteCustomDocument> {
+		return XNoteCustomDocument.create(uri, openContext.backupId);
+	}
+
+	async saveCustomDocument(document: XNoteCustomDocument, cancellation: vscode.CancellationToken): Promise<void> {
+		await document.save(cancellation);
+	}
+
+	async saveCustomDocumentAs(
+		document: XNoteCustomDocument,
+		destination: vscode.Uri,
+		cancellation: vscode.CancellationToken,
+	): Promise<void> {
+		await document.saveAs(destination, cancellation);
+	}
+
+	async revertCustomDocument(document: XNoteCustomDocument, cancellation: vscode.CancellationToken): Promise<void> {
+		await document.revert(cancellation);
+		const webview = this.webviews.get(document);
+		if (webview) {
+			await this.sendDocument(document, webview);
+		}
+	}
+
+	async backupCustomDocument(
+		document: XNoteCustomDocument,
+		context: vscode.CustomDocumentBackupContext,
+		cancellation: vscode.CancellationToken,
+	): Promise<vscode.CustomDocumentBackup> {
+		return document.backup(context.destination, cancellation);
+	}
+
+	private async sendDocument(document: XNoteCustomDocument, webview: vscode.Webview): Promise<void> {
+		try {
+			const archive = document.archive;
+			const needed = collectRenderAssetNames(archive.manifest);
+			const assets: Record<string, string> = {};
+			for (const [name, bytes] of archive.entries) {
+				if (needed.has(name) || needed.has(name.replace(/\\/g, "/"))) {
+					assets[name] = Buffer.from(bytes).toString("base64");
+				}
+			}
+			await webview.postMessage({
+				type: "load",
+				manifest: archive.manifest,
+				flowXml: archive.flowXml,
+				assets,
+				renderScale: getRenderScale(),
+				fileName: path.basename(document.uri.path),
+				canUndo: document.canUndo,
+				canRedo: document.canRedo,
+			});
+		} catch (err) {
+			const message = `Could not load document: ${err instanceof Error ? err.message : String(err)}`;
+			await webview.postMessage({ type: "error", message });
+		}
 	}
 
 	resolveCustomEditor(document: XNoteCustomDocument, webviewPanel: vscode.WebviewPanel): void {
@@ -61,24 +263,25 @@ export class XNoteEditorProvider implements vscode.CustomReadonlyEditorProvider<
 		};
 
 		webview.html = this.getHtmlForWebview(webview, webviewRoot);
+		this.webviews.set(document, webview);
 
 		let disposed = false;
-		const sendDocument = async () => {
-			try {
-				const bytes = await vscode.workspace.fs.readFile(document.uri);
-				if (disposed) return;
-				const base64 = Buffer.from(bytes).toString("base64");
-				await webview.postMessage({
-					type: "load",
-					base64,
-					renderScale: getRenderScale(),
-					fileName: path.basename(document.uri.path),
-				});
-			} catch (err) {
-				if (disposed) return;
-				const message = `Could not read file: ${err instanceof Error ? err.message : String(err)}`;
-				await webview.postMessage({ type: "error", message });
-			}
+		let lastDirtyWarnAt = 0;
+
+		const safeSendDocument = async () => {
+			if (disposed) return;
+			await this.sendDocument(document, webview);
+		};
+
+		const postApplyEdit = (direction: "undo" | "redo", edit: XNoteEdit) => {
+			if (disposed) return;
+			void webview.postMessage({
+				type: "applyEdit",
+				direction,
+				edit,
+				canUndo: document.canUndo,
+				canRedo: document.canRedo,
+			});
 		};
 
 		const disposables: vscode.Disposable[] = [];
@@ -88,8 +291,57 @@ export class XNoteEditorProvider implements vscode.CustomReadonlyEditorProvider<
 				if (!msg || typeof msg !== "object") return;
 				switch (msg.type) {
 					case "ready":
+						void safeSendDocument();
+						break;
 					case "reload":
-						void sendDocument();
+						void (async () => {
+							if (document.isDirty) {
+								const choice = await vscode.window.showWarningMessage(
+									"Discard unsaved changes and reload from disk?",
+									{ modal: true },
+									"Discard & Reload",
+								);
+								if (choice !== "Discard & Reload" || disposed) return;
+							}
+							try {
+								await document.revert();
+								await safeSendDocument();
+							} catch (err) {
+								const message = `Could not reload file: ${err instanceof Error ? err.message : String(err)}`;
+								if (!disposed) await webview.postMessage({ type: "error", message });
+							}
+						})();
+						break;
+					case "edit": {
+						if (!isValidEdit(msg.edit)) return;
+						const edit = msg.edit;
+						document.applyNewEdit(edit);
+						this._onDidChangeCustomDocument.fire({
+							document,
+							label: editLabel(edit),
+							undo: () => {
+								document.undoEdit(edit);
+								postApplyEdit("undo", edit);
+							},
+							redo: () => {
+								document.redoEdit(edit);
+								postApplyEdit("redo", edit);
+							},
+						});
+						if (!disposed) {
+							void webview.postMessage({
+								type: "historyState",
+								canUndo: document.canUndo,
+								canRedo: document.canRedo,
+							});
+						}
+						break;
+					}
+					case "undo":
+						void vscode.commands.executeCommand("undo");
+						break;
+					case "redo":
+						void vscode.commands.executeCommand("redo");
 						break;
 					case "notify":
 						if (typeof msg.message === "string" && msg.message.length > 0) {
@@ -124,7 +376,26 @@ export class XNoteEditorProvider implements vscode.CustomReadonlyEditorProvider<
 				if (reloadTimer) clearTimeout(reloadTimer);
 				reloadTimer = setTimeout(() => {
 					reloadTimer = undefined;
-					if (!disposed) void sendDocument();
+					if (disposed || document.isSuppressingWatcher) return;
+					if (document.isDirty) {
+						const now = Date.now();
+						if (now - lastDirtyWarnAt > DIRTY_WARN_COOLDOWN_MS) {
+							lastDirtyWarnAt = now;
+							void vscode.window.showWarningMessage(
+								"The .xnote file changed on disk while you have unsaved edits. Save to overwrite or click Reload to discard local changes.",
+							);
+						}
+						return;
+					}
+					void (async () => {
+						try {
+							await document.revert();
+							await safeSendDocument();
+						} catch (err) {
+							const message = `Could not reload file: ${err instanceof Error ? err.message : String(err)}`;
+							if (!disposed) await webview.postMessage({ type: "error", message });
+						}
+					})();
 				}, RELOAD_DEBOUNCE_MS);
 			};
 			disposables.push(
@@ -136,6 +407,7 @@ export class XNoteEditorProvider implements vscode.CustomReadonlyEditorProvider<
 
 		webviewPanel.onDidDispose(() => {
 			disposed = true;
+			this.webviews.delete(document);
 			if (reloadTimer) {
 				clearTimeout(reloadTimer);
 				reloadTimer = undefined;
@@ -169,7 +441,7 @@ export class XNoteEditorProvider implements vscode.CustomReadonlyEditorProvider<
 	<meta charset="UTF-8">
 	<meta http-equiv="Content-Security-Policy" content="${csp}">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>xnotes Viewer</title>
+	<title>xnotes Editor</title>
 	<link rel="stylesheet" href="${katexStyleUri}">
 	<link rel="stylesheet" href="${styleUri}">
 </head>

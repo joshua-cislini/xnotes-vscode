@@ -1,6 +1,6 @@
-# xnotes Viewer for Visual Studio Code
+# xnotes Editor for Visual Studio Code
 
-Read-only custom editor for `.xnote` and `.xnotes` handwritten notes from the [xnotes Android app](https://github.com/shardulvs/xnotes-android) (including n-notes additions).
+Viewer and lossless custom editor for `.xnote` and `.xnotes` handwritten notes from the [xnotes Android app](https://github.com/shardulvs/xnotes-android) and [Sponka](https://github.com/NeDDy3z/Sponka) (including n-notes additions).
 
 ## Origin & Attribution
 
@@ -8,10 +8,17 @@ This codebase is a Visual Studio Code port derived from **[xnotes-obsidian](http
 
 This is an **unofficial community extension** and is not affiliated with or endorsed by `shardulvs` (the creator of `xnotes-android`).
 
-The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, and text/page rendering engine originate from `xnotes-obsidian`. This port wraps them in VS Code's `CustomReadonlyEditorProvider` and Webview APIs, swaps Obsidian's built-in MathJax and PDF.js loaders for bundled KaTeX and `pdfjs-dist`, adapts styling to VS Code theme variables, and adds automatic file-watcher reload and keyboard zoom shortcuts. See [NOTICE](NOTICE) for full attribution details and a list of modified vs. unmodified files.
+The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, and text/page rendering engine originate from `xnotes-obsidian`. This port wraps them in VS Code's `CustomEditorProvider` and Webview APIs, swaps Obsidian's built-in MathJax and PDF.js loaders for bundled KaTeX and `pdfjs-dist`, adapts styling to VS Code theme variables, adds lossless archive round-tripping (preserving unknown manifest fields and untouched ZIP entries), interactive ink & page editing, automatic file-watcher reload, and keyboard shortcuts. See [NOTICE](NOTICE) for full attribution details and a list of modified vs. unmodified files.
 
 ## Features
 
+- **Editing (Milestone 1)**:
+  - Pressure-aware **Pen** (`Ballpoint`, `Calligraphy`, `Taper`, `Dashed`) with optional **Neon glow**
+  - **Highlighter** with adjustable opacity and inverse/lighten mode for dark paper
+  - **Whole-stroke Eraser** (respects locked items and Insert-space cuts; stylus tail button supported)
+  - **Add / Delete blank pages** with automatic bookmark index shifting
+  - Native VS Code **Save**, **Save As**, **Revert**, **Undo/Redo**, and **Hot Exit Backup**
+  - Lossless `.xnote` round-tripping compatible with `xnotes-android` and `Sponka`: unknown manifest/page/item fields, `flow.xml`, `markups.xfdf`, `templates/*.xtemplate`, audio, and `assets/source.pdf` are preserved verbatim (`assets/*` stored uncompressed before deflated `flow.xml` and `manifest.json`)
 - Pressure-, speed-, direction-, and taper-shaped strokes (`pen`, `dashed`, `calligraphy`, `speed`, `taper`, `highlighter`, neon) and Insert-space cuts
 - Shapes (lines, arrows, rectangles, ellipses, triangles, polygons, polylines, curves, functions, splines, coordinate axes, number lines)
 - Embedded images (with rotation, flip, orientation, and cropped parts) and filled vector regions
@@ -19,17 +26,23 @@ The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, an
 - n-notes flowing rich text (`flow.xml`): headings, lists, checkboxes, code blocks, tables, links, and inline/display LaTeX
 - LaTeX formula typesetting powered by bundled [KaTeX](https://katex.org/)
 - PDF background pages powered by bundled [PDF.js](https://mozilla.github.io/pdf.js/)
-- Automatic reload when the `.xnote` file changes on disk (e.g. via Syncthing)
+- Automatic reload when the `.xnote` file changes on disk while clean (warns without overwriting unsaved edits)
 
 ## Controls
 
 | Action | Shortcut / Gesture |
 | --- | --- |
+| Hand / Pan tool | `V` or `1`, or hold `Space` while drawing |
+| Pen tool | `P` or `2` |
+| Highlighter tool | `H` or `3` |
+| Eraser tool | `E` or `4` (or stylus tail eraser) |
+| Undo / Redo | `Ctrl`/`Cmd` + `Z` / `Ctrl`/`Cmd` + `Shift` + `Z` (or `Y`) |
+| Save | `Ctrl`/`Cmd` + `S` (native VS Code Save) |
 | Zoom in | `+` button, `Ctrl`/`Cmd` + `=` / `+`, or `Ctrl` + scroll / pinch |
 | Zoom out | `-` button, `Ctrl`/`Cmd` + `-`, or `Ctrl` + scroll / pinch |
 | Fit page width | `Fit` button or `Ctrl`/`Cmd` + `0` |
 | Reset zoom to 100% | Click the zoom percentage label |
-| Reload note | `Reload` button (also automatic on file change) |
+| Reload note | `Reload` button (also automatic on external change when clean) |
 
 ## Settings
 
