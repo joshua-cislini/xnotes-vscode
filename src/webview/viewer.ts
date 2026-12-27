@@ -1041,6 +1041,9 @@ export class XNoteViewer {
 				case "text":
 					this.tools.textSizePt = v;
 					break;
+				case "tape":
+					this.tools.tapeWidth = v;
+					break;
 				default:
 					this.tools.penWidth = v;
 					break;
@@ -4018,6 +4021,7 @@ export class XNoteViewer {
 		const edit: XNoteEdit = { type: "addPage", pageIndex: insertAt, page, prevBookmarks, nextBookmarks };
 		applyEdit(this.doc.manifest, edit);
 		this.activePageIndex = insertAt;
+		this.syncBookmarksUi();
 		void this.syncPageAdditionOrDeletion("add", insertAt);
 		this.options.onEdit(edit);
 		this.announce(`Page ${insertAt + 1} added`);
@@ -4033,6 +4037,7 @@ export class XNoteViewer {
 		const edit: XNoteEdit = { type: "deletePage", pageIndex: deleteAt, page, prevBookmarks, nextBookmarks };
 		applyEdit(this.doc.manifest, edit);
 		this.activePageIndex = Math.min(deleteAt, this.doc.manifest.pages.length - 1);
+		this.syncBookmarksUi();
 		void this.syncPageAdditionOrDeletion("delete", deleteAt);
 		this.options.onEdit(edit);
 		this.announce(`Page ${deleteAt + 1} deleted`);
