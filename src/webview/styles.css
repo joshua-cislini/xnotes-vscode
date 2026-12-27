@@ -325,6 +325,16 @@ body,
 	touch-action: none;
 }
 
+.xnote-pages.tool-select .xnote-page-canvas {
+	cursor: default;
+	touch-action: none;
+}
+
+.xnote-pages.tool-text .xnote-page-canvas {
+	cursor: text;
+	touch-action: none;
+}
+
 .xnote-pages.tool-eraser .xnote-page-canvas {
 	cursor: none;
 	touch-action: none;
@@ -349,6 +359,145 @@ body,
 	width: 100%;
 	height: 100%;
 	pointer-events: none;
+}
+
+/* ── Selection / Transform overlay ──────────────────────────────────────── */
+
+.xnote-selection-box {
+	position: absolute;
+	border: 1.5px solid var(--vscode-focusBorder, #007fd4);
+	background: rgba(0, 127, 212, 0.06);
+	box-sizing: border-box;
+	cursor: move;
+	z-index: 4;
+}
+
+.xnote-handle {
+	position: absolute;
+	width: 9px;
+	height: 9px;
+	border-radius: 2px;
+	background: var(--vscode-editor-background, #1e1e1e);
+	border: 1.5px solid var(--vscode-focusBorder, #007fd4);
+	box-sizing: border-box;
+}
+
+.xnote-handle-nw { top: -5px; left: -5px; cursor: nwse-resize; }
+.xnote-handle-ne { top: -5px; right: -5px; cursor: nesw-resize; }
+.xnote-handle-sw { bottom: -5px; left: -5px; cursor: nesw-resize; }
+.xnote-handle-se { bottom: -5px; right: -5px; cursor: nwse-resize; }
+.xnote-handle-w { top: 50%; left: -5px; margin-top: -4.5px; cursor: ew-resize; }
+.xnote-handle-e { top: 50%; right: -5px; margin-top: -4.5px; cursor: ew-resize; }
+
+.xnote-sel-actions {
+	position: absolute;
+	top: -30px;
+	right: 0;
+	display: inline-flex;
+	gap: 3px;
+	padding: 2px;
+	border-radius: 4px;
+	background: var(--vscode-editorWidget-background, #252526);
+	border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.4));
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+	cursor: default;
+	white-space: nowrap;
+}
+
+.xnote-marquee {
+	position: absolute;
+	border: 1px dashed var(--vscode-focusBorder, #007fd4);
+	background: rgba(0, 127, 212, 0.12);
+	pointer-events: none;
+	z-index: 4;
+}
+
+/* ── Inline Text / LaTeX editor overlay ─────────────────────────────────── */
+
+.xnote-text-editor {
+	position: absolute;
+	z-index: 6;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 6px;
+	border-radius: 5px;
+	background: var(--vscode-editorWidget-background, #252526);
+	border: 1.5px solid var(--vscode-focusBorder, #007fd4);
+	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+	min-width: 240px;
+}
+
+.xnote-text-minibar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 3px;
+}
+
+.xnote-text-input {
+	width: 100%;
+	box-sizing: border-box;
+	resize: horizontal;
+	min-height: 44px;
+	padding: 5px 6px;
+	border-radius: 3px;
+	border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.4)));
+	background: var(--vscode-input-background, #1e1e1e);
+	color: var(--vscode-input-foreground, #ffffff);
+	font-family: var(--vscode-editor-font-family, monospace);
+	font-size: 13px;
+	line-height: 1.35;
+}
+
+.xnote-latex-preview {
+	padding: 6px;
+	border-radius: 3px;
+	background: var(--vscode-editor-background, #1e1e1e);
+	border: 1px dashed var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+	overflow-x: auto;
+	text-align: center;
+	color: var(--vscode-foreground, #cccccc);
+}
+
+.xnote-btn-primary {
+	background: var(--vscode-button-background, #0e639c);
+	color: var(--vscode-button-foreground, #ffffff);
+}
+
+.xnote-seg-row {
+	display: grid;
+	grid-template-columns: repeat(2, 1fr);
+	gap: 3px;
+}
+
+.xnote-shape-grid {
+	display: grid;
+	grid-template-columns: repeat(4, 1fr);
+	gap: 3px;
+}
+
+.xnote-fmt-row {
+	display: grid;
+	grid-template-columns: repeat(7, 1fr);
+	gap: 2px;
+}
+
+.xnote-pop-inline-flags {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.xnote-select {
+	background: var(--vscode-dropdown-background, #3c3c3c);
+	color: var(--vscode-dropdown-foreground, #f0f0f0);
+	border: 1px solid var(--vscode-dropdown-border, rgba(128, 128, 128, 0.4));
+	border-radius: 3px;
+	padding: 2px 5px;
+	font: inherit;
+	font-size: 11px;
 }
 
 .xnote-eraser-cursor {

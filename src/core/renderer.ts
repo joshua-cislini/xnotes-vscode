@@ -570,6 +570,10 @@ function drawFill(ctx: CanvasRenderingContext2D, item: FillItem): void {
 	ctx.restore();
 }
 
+export function renderShape(ctx: CanvasRenderingContext2D, item: ShapeItem): void {
+	drawShape(ctx, item);
+}
+
 function drawShape(ctx: CanvasRenderingContext2D, item: ShapeItem): void {
 	ctx.save();
 	ctx.strokeStyle = rgbaCss(item.stroke_rgba);

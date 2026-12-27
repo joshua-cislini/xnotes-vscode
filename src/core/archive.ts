@@ -89,3 +89,33 @@ export function collectRenderAssetNames(manifest: Manifest): Set<string> {
 	}
 	return names;
 }
+
+// Allocate the lowest unused assets/image-NNN.<ext> path across the archive and manifest.
+export function nextImageAssetName(
+	manifest: Manifest,
+	existingKeys: Iterable<string>,
+	ext: string,
+): string {
+	const used = new Set<string>();
+	for (const k of existingKeys) {
+		used.add(k.replace(/\\/g, "/"));
+	}
+	for (const page of manifest.pages) {
+		if (!Array.isArray(page.items)) continue;
+		for (const item of page.items) {
+			if (item && item.kind === "image" && typeof item.asset === "string") {
+				used.add(item.asset.replace(/\\/g, "/"));
+			}
+		}
+	}
+	const raw = ext.toLowerCase().replace(/^\./, "");
+	const cleanExt = raw === "jpeg" ? "jpg" : raw === "png" || raw === "jpg" || raw === "webp" || raw === "gif" ? raw : "png";
+	const usedNumbers = new Set<number>();
+	for (const name of used) {
+		const m = /^assets\/image-(\d+)\.[^/]+$/.exec(name);
+		if (m) usedNumbers.add(parseInt(m[1], 10));
+	}
+	let idx = 0;
+	while (usedNumbers.has(idx)) idx++;
+	return `assets/image-${String(idx).padStart(3, "0")}.${cleanExt}`;
+}

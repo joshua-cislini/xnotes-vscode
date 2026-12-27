@@ -1,14 +1,24 @@
 import { roundStrokeSamples } from "./edits.ts";
-import type { Rgba, StrokeConfig, StrokeItem } from "./manifestTypes.ts";
+import type { Point, Rgba, ShapeItem, StrokeConfig, StrokeItem, TextAlign, TextItem } from "./manifestTypes.ts";
 
-// Tool state, color palettes matching InkPalette.kt, and stroke item factory.
+// Tool state, color palettes matching InkPalette.kt, and item factories.
 // Zero DOM dependencies.
 
-export type EditorTool = "hand" | "pen" | "highlighter" | "eraser";
+export type EditorTool = "hand" | "select" | "pen" | "highlighter" | "eraser" | "shape" | "text";
+export type EraseMode = "stroke" | "area";
 export type PenTip = "pen" | "calligraphy" | "taper" | "dashed";
+export type ShapeKindOption = "line" | "arrow" | "rectangle" | "ellipse" | "triangle" | "axes" | "numberline";
+export type FontFaceOption = "sans" | "serif" | "mono" | "hand";
+
+const CLOSED_SHAPES = new Set<ShapeKindOption>(["rectangle", "ellipse", "triangle"]);
+const LINE_SHAPES = new Set<ShapeKindOption>(["line", "arrow", "numberline"]);
 
 function rgb(hex: number): Rgba {
 	return [(hex >> 16) & 0xff, (hex >> 8) & 0xff, hex & 0xff, 255];
+}
+
+function round2(v: number): number {
+	return Math.round(v * 100) / 100;
 }
 
 // Matching xnotes-android InkPalette.kt dark & light slots.
@@ -60,7 +70,24 @@ export interface ToolState {
 	highlighterWidth: number;
 	highlighterAlpha: number;
 	highlighterInverse: boolean;
+	eraseMode: EraseMode;
 	eraserRadius: number;
+	shapeKind: ShapeKindOption;
+	shapeColor: Rgba;
+	shapeFillEnabled: boolean;
+	shapeFillColor: Rgba;
+	shapeWidth: number;
+	shapeDashed: boolean;
+	shapeNeon: boolean;
+	textColor: Rgba;
+	textSizePt: number;
+	textFontFace: FontFaceOption;
+	textBold: boolean;
+	textItalic: boolean;
+	textUnderline: boolean;
+	textStrike: boolean;
+	textAlign: TextAlign;
+	textMath: boolean;
 }
 
 export function createDefaultToolState(): ToolState {
@@ -74,7 +101,24 @@ export function createDefaultToolState(): ToolState {
 		highlighterWidth: 18,
 		highlighterAlpha: 0.4,
 		highlighterInverse: false,
+		eraseMode: "stroke",
 		eraserRadius: 14,
+		shapeKind: "rectangle",
+		shapeColor: [26, 23, 38, 255],
+		shapeFillEnabled: false,
+		shapeFillColor: [92, 140, 255, 70],
+		shapeWidth: 3,
+		shapeDashed: false,
+		shapeNeon: false,
+		textColor: [26, 23, 38, 255],
+		textSizePt: 14,
+		textFontFace: "sans",
+		textBold: false,
+		textItalic: false,
+		textUnderline: false,
+		textStrike: false,
+		textAlign: "left",
+		textMath: false,
 	};
 }
 
@@ -150,5 +194,80 @@ export function createStrokeItem(
 	if (smoothScale !== 1) {
 		item.smooth_scale = Math.round(smoothScale * 10000) / 10000;
 	}
+	return item;
+}
+
+export function createShapeItem(
+	state: ToolState,
+	start: Point,
+	end: Point,
+	constrainShift = false,
+): ShapeItem {
+	const [sx, sy] = start;
+	let [ex, ey] = end;
+
+	if (constrainShift) {
+		const dx = ex - sx;
+		const dy = ey - sy;
+		if (LINE_SHAPES.has(state.shapeKind)) {
+			const len = Math.hypot(dx, dy);
+			if (len > 1e-6) {
+				const step = Math.PI / 12; // 15°
+				const angle = Math.round(Math.atan2(dy, dx) / step) * step;
+				ex = sx + Math.cos(angle) * len;
+				ey = sy + Math.sin(angle) * len;
+			}
+		} else {
+			const side = Math.max(Math.abs(dx), Math.abs(dy));
+			ex = sx + (dx < 0 ? -side : side);
+			ey = sy + (dy < 0 ? -side : side);
+		}
+	}
+
+	const item: ShapeItem = {
+		kind: "shape",
+		shape: state.shapeKind,
+		start: [round2(sx), round2(sy)],
+		end: [round2(ex), round2(ey)],
+		stroke_rgba: [...state.shapeColor],
+		stroke_width: state.shapeWidth,
+		fill_rgba:
+			state.shapeFillEnabled && CLOSED_SHAPES.has(state.shapeKind) ? [...state.shapeFillColor] : null,
+	};
+	if (state.shapeDashed) {
+		item.dashed = true;
+		item.dash_length = 10;
+		item.dash_gap = 8;
+	}
+	if (state.shapeNeon) {
+		item.neon = true;
+		item.neon_strength = 0.6;
+	}
+	return item;
+}
+
+export function createTextItem(
+	state: ToolState,
+	pos: Point,
+	text: string,
+	width = 260,
+): TextItem {
+	const item: TextItem = {
+		kind: "text",
+		pos: [round2(pos[0]), round2(pos[1])],
+		width: round2(Math.max(24, width)),
+		text,
+		rgba: [...state.textColor],
+		point_size: state.textSizePt,
+	};
+	if (state.textFontFace && state.textFontFace !== "mono") {
+		item.font_face = state.textFontFace;
+	}
+	if (state.textBold) item.bold = true;
+	if (state.textItalic) item.italic = true;
+	if (state.textUnderline) item.underline = true;
+	if (state.textStrike) item.strike = true;
+	if (state.textAlign !== "left") item.align = state.textAlign;
+	if (state.textMath) item.math = true;
 	return item;
 }
