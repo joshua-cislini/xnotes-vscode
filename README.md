@@ -25,6 +25,9 @@ The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, an
   - **Shapes**: `Line`, `Arrow`, `Rectangle`, `Ellipse`, `Triangle`, `Axes`, `Number line` with dashed, neon, fill, and `Shift` angle/square snapping
   - **Text & LaTeX Boxes**: inline editor with live KaTeX preview, font family (`Sans`/`Serif`/`Mono`/`Hand`), bold/italic/underline/strike, alignment, and double-click to edit existing boxes
   - **Image Insert & Paste**: toolbar file picker or `Ctrl/Cmd+V` clipboard paste with automatic `assets/image-NNN.<ext>` allocation and full Undo/Redo asset syncing
+- **Editing (Milestone 3)**:
+  - **Flowing Rich Text (`flow.xml`)**: docked Markdown side panel with live debounced page preview, snippet bar, font/size/margin/color defaults, lossless ODF + `xnotes:*` XML serialization (headings, lists, checkboxes, code blocks, pipe tables, quotes/callouts, links, inline & display LaTeX)
+  - **Page & Paper Management**: duplicate pages, reorder pages up/down (with bookmark index shifting), and per-page or document-wide paper color, pattern (`none`/`lines`/`grid`/`dots`), spacing, and ruling color/opacity editor
 - Pressure-, speed-, direction-, and taper-shaped strokes (`pen`, `dashed`, `calligraphy`, `speed`, `taper`, `highlighter`, neon) and Insert-space cuts
 - Shapes (lines, arrows, rectangles, ellipses, triangles, polygons, polylines, curves, functions, splines, coordinate axes, number lines)
 - Embedded images (with rotation, flip, orientation, and cropped parts) and filled vector regions
@@ -45,6 +48,7 @@ The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, an
 | Eraser tool (whole / area) | `E` or `5` (or stylus tail eraser) |
 | Shape tool | `S` or `6` (hold `Shift` to snap angle / square) |
 | Text / LaTeX tool | `T` or `7` (double-click text box to edit, `Ctrl/Cmd+Enter` commit, `Esc` cancel) |
+| Flowing Text panel | `F` (`Ctrl/Cmd+Enter` to apply draft) |
 | Paste image | `Ctrl`/`Cmd` + `V` (or toolbar Insert Image button) |
 | Undo / Redo | `Ctrl`/`Cmd` + `Z` / `Ctrl`/`Cmd` + `Shift` + `Z` (or `Y`) |
 | Save | `Ctrl`/`Cmd` + `S` (native VS Code Save) |

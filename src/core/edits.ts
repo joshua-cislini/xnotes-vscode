@@ -1,4 +1,4 @@
-import type { Item, Manifest, Page, StrokeItem } from "./manifestTypes.ts";
+import type { Item, Manifest, Page, PageStyle, StrokeItem } from "./manifestTypes.ts";
 
 // Pure, serializable, invertible edit commands shared by the extension host and webview.
 // Zero DOM dependencies.
@@ -28,10 +28,36 @@ export type XNoteEdit =
 			label?: string;
 	  }
 	| { type: "addPage"; pageIndex: number; page: Page; prevBookmarks?: unknown[]; nextBookmarks?: unknown[] }
-	| { type: "deletePage"; pageIndex: number; page: Page; prevBookmarks?: unknown[]; nextBookmarks?: unknown[] };
+	| { type: "deletePage"; pageIndex: number; page: Page; prevBookmarks?: unknown[]; nextBookmarks?: unknown[] }
+	| { type: "reorderPage"; fromIndex: number; toIndex: number; prevBookmarks?: unknown[]; nextBookmarks?: unknown[] }
+	| {
+			type: "setPageStyle";
+			target: "page" | "document";
+			pageIndex?: number;
+			prevStyle?: PageStyle;
+			nextStyle?: PageStyle;
+			label?: string;
+	  }
+	| { type: "setFlowXml"; prevFlowXml: string | null; nextFlowXml: string | null; label?: string };
 
 function cloneValue<T>(v: T): T {
 	return structuredClone(v);
+}
+
+function movePage(manifest: Manifest, from: number, to: number): void {
+	if (from === to) return;
+	if (from < 0 || from >= manifest.pages.length) return;
+	if (to < 0 || to >= manifest.pages.length) return;
+	const [page] = manifest.pages.splice(from, 1);
+	manifest.pages.splice(to, 0, page);
+}
+
+function assignStyle(target: { style?: PageStyle }, style: PageStyle | undefined): void {
+	if (style === undefined) {
+		delete target.style;
+	} else {
+		target.style = cloneValue(style);
+	}
 }
 
 export function applyEdit(manifest: Manifest, edit: XNoteEdit): void {
@@ -98,6 +124,25 @@ export function applyEdit(manifest: Manifest, edit: XNoteEdit): void {
 			}
 			break;
 		}
+		case "reorderPage": {
+			movePage(manifest, edit.fromIndex, edit.toIndex);
+			if (edit.nextBookmarks !== undefined) {
+				manifest.bookmarks = cloneValue(edit.nextBookmarks);
+			}
+			break;
+		}
+		case "setPageStyle": {
+			if (edit.target === "document") {
+				assignStyle(manifest, edit.nextStyle);
+			} else if (edit.pageIndex !== undefined) {
+				const page = manifest.pages[edit.pageIndex];
+				if (page) assignStyle(page, edit.nextStyle);
+			}
+			break;
+		}
+		case "setFlowXml":
+			// Applied to archive.flowXml on the host and doc.flow in the webview.
+			break;
 	}
 }
 
@@ -166,6 +211,25 @@ export function revertEdit(manifest: Manifest, edit: XNoteEdit): void {
 			}
 			break;
 		}
+		case "reorderPage": {
+			movePage(manifest, edit.toIndex, edit.fromIndex);
+			if (edit.prevBookmarks !== undefined) {
+				manifest.bookmarks = cloneValue(edit.prevBookmarks);
+			}
+			break;
+		}
+		case "setPageStyle": {
+			if (edit.target === "document") {
+				assignStyle(manifest, edit.prevStyle);
+			} else if (edit.pageIndex !== undefined) {
+				const page = manifest.pages[edit.pageIndex];
+				if (page) assignStyle(page, edit.prevStyle);
+			}
+			break;
+		}
+		case "setFlowXml":
+			// Reverted on archive.flowXml on the host and doc.flow in the webview.
+			break;
 	}
 }
 
@@ -194,6 +258,22 @@ export function shiftBookmarksForDelete(bookmarks: unknown[] | undefined, delete
 		out.push(b.page > deleteAt ? { ...cloneValue(b), page: b.page - 1 } : cloneValue(b));
 	}
 	return out;
+}
+
+export function shiftBookmarksForReorder(
+	bookmarks: unknown[] | undefined,
+	fromIndex: number,
+	toIndex: number,
+): unknown[] | undefined {
+	if (!bookmarks) return undefined;
+	return bookmarks.map((b) => {
+		if (!isBookmarkObject(b)) return cloneValue(b);
+		const p = b.page;
+		if (p === fromIndex) return { ...cloneValue(b), page: toIndex };
+		if (fromIndex < toIndex && p > fromIndex && p <= toIndex) return { ...cloneValue(b), page: p - 1 };
+		if (fromIndex > toIndex && p >= toIndex && p < fromIndex) return { ...cloneValue(b), page: p + 1 };
+		return cloneValue(b);
+	});
 }
 
 export function createBlankPage(manifest: Manifest): Page {
@@ -248,5 +328,11 @@ export function editLabel(edit: XNoteEdit): string {
 			return "Add page";
 		case "deletePage":
 			return "Delete page";
+		case "reorderPage":
+			return "Reorder page";
+		case "setPageStyle":
+			return edit.label ?? "Change page style";
+		case "setFlowXml":
+			return edit.label ?? "Edit flowing text";
 	}
 }

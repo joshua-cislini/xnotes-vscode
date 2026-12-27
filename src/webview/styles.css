@@ -583,3 +583,112 @@ body,
 		transition: background-color 120ms ease;
 	}
 }
+
+/* ── Workspace split & Flowing Text panel ───────────────────────────────── */
+
+.xnote-workspace {
+	flex: 1 1 auto;
+	min-height: 0;
+	display: flex;
+	flex-direction: row;
+	overflow: hidden;
+}
+
+.xnote-flow-panel {
+	width: 340px;
+	max-width: 48%;
+	flex-shrink: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 10px;
+	border-inline-start: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+	background: var(--vscode-sideBar-background, var(--vscode-editorWidget-background, #252526));
+	overflow: hidden;
+}
+
+.xnote-flow-panel[hidden] {
+	display: none;
+}
+
+.xnote-flow-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+}
+
+.xnote-flow-title-wrap {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 12px;
+}
+
+.xnote-flow-badge {
+	font-size: 10px;
+	padding: 1px 6px;
+	border-radius: 10px;
+	border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.4));
+	color: var(--vscode-descriptionForeground, #aaaaaa);
+}
+
+.xnote-flow-badge.is-dirty {
+	color: var(--vscode-editorWarning-foreground, #cca700);
+	border-color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.xnote-flow-defaults {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+	font-size: 11px;
+}
+
+.xnote-flow-num {
+	width: 44px;
+	padding: 2px 4px;
+	border-radius: 3px;
+	border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.4)));
+	background: var(--vscode-input-background, #1e1e1e);
+	color: var(--vscode-input-foreground, #ffffff);
+	font: inherit;
+	font-variant-numeric: tabular-nums;
+}
+
+.xnote-flow-snippets {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 3px;
+}
+
+.xnote-flow-textarea {
+	flex: 1 1 auto;
+	min-height: 120px;
+	width: 100%;
+	box-sizing: border-box;
+	resize: none;
+	padding: 8px;
+	border-radius: 4px;
+	border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.4)));
+	background: var(--vscode-input-background, #1e1e1e);
+	color: var(--vscode-input-foreground, #ffffff);
+	font-family: var(--vscode-editor-font-family, monospace);
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.xnote-flow-textarea:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder, #007fd4);
+	outline-offset: -1px;
+}
+
+.xnote-paper-swatch {
+	width: 18px;
+	height: 18px;
+	padding: 0;
+	border-radius: 3px;
+	border: 1px solid rgba(128, 128, 128, 0.55);
+	cursor: pointer;
+}

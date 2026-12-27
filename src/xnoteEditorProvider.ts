@@ -96,6 +96,9 @@ export class XNoteCustomDocument implements vscode.CustomDocument {
 	applyNewEdit(edit: XNoteEdit): void {
 		applyEdit(this._archive.manifest, edit);
 		this.addAssetsFromEdit(edit);
+		if (edit.type === "setFlowXml") {
+			this._archive.flowXml = edit.nextFlowXml;
+		}
 		this._edits.length = this._cursor;
 		this._edits.push(edit);
 		this._cursor++;
@@ -108,12 +111,18 @@ export class XNoteCustomDocument implements vscode.CustomDocument {
 	undoEdit(edit: XNoteEdit): void {
 		revertEdit(this._archive.manifest, edit);
 		this.pruneAssetsFromEdit(edit);
+		if (edit.type === "setFlowXml") {
+			this._archive.flowXml = edit.prevFlowXml;
+		}
 		this._cursor = Math.max(0, this._cursor - 1);
 	}
 
 	redoEdit(edit: XNoteEdit): void {
 		applyEdit(this._archive.manifest, edit);
 		this.addAssetsFromEdit(edit);
+		if (edit.type === "setFlowXml") {
+			this._archive.flowXml = edit.nextFlowXml;
+		}
 		this._cursor = Math.min(this._edits.length, this._cursor + 1);
 	}
 
@@ -179,24 +188,41 @@ type WebviewMessage =
 	| { type: "redo" }
 	| { type: "notify"; level?: "warning" | "error"; message?: string };
 
+function isNonNegativeInt(v: unknown): v is number {
+	return typeof v === "number" && Number.isInteger(v) && v >= 0;
+}
+
 function isValidEdit(v: unknown): v is XNoteEdit {
 	if (!v || typeof v !== "object") return false;
 	const e = v as Record<string, unknown>;
-	if (typeof e.pageIndex !== "number" || !Number.isInteger(e.pageIndex) || e.pageIndex < 0) return false;
 	switch (e.type) {
 		case "addStroke":
-			return typeof e.itemIndex === "number" && Boolean(e.stroke && typeof e.stroke === "object");
+			return (
+				isNonNegativeInt(e.pageIndex) &&
+				typeof e.itemIndex === "number" &&
+				Boolean(e.stroke && typeof e.stroke === "object")
+			);
 		case "removeItems":
-			return Array.isArray(e.removed);
+			return isNonNegativeInt(e.pageIndex) && Array.isArray(e.removed);
 		case "addItems":
-			return Array.isArray(e.items);
+			return isNonNegativeInt(e.pageIndex) && Array.isArray(e.items);
 		case "replaceItems":
-			return Array.isArray(e.prev) && Array.isArray(e.next);
+			return isNonNegativeInt(e.pageIndex) && Array.isArray(e.prev) && Array.isArray(e.next);
 		case "replacePageItems":
-			return Array.isArray(e.prevItems) && Array.isArray(e.nextItems);
+			return isNonNegativeInt(e.pageIndex) && Array.isArray(e.prevItems) && Array.isArray(e.nextItems);
 		case "addPage":
 		case "deletePage":
-			return Boolean(e.page && typeof e.page === "object");
+			return isNonNegativeInt(e.pageIndex) && Boolean(e.page && typeof e.page === "object");
+		case "reorderPage":
+			return isNonNegativeInt(e.fromIndex) && isNonNegativeInt(e.toIndex);
+		case "setPageStyle":
+			if (e.target === "document") return true;
+			return e.target === "page" && isNonNegativeInt(e.pageIndex);
+		case "setFlowXml":
+			return (
+				(e.prevFlowXml === null || typeof e.prevFlowXml === "string") &&
+				(e.nextFlowXml === null || typeof e.nextFlowXml === "string")
+			);
 		default:
 			return false;
 	}
