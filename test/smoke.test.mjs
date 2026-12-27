@@ -978,6 +978,268 @@ try {
 	}
 	console.log("   OK");
 
+	// 15. Test flowSerializer.ts (writeFlowXml / serializeFlowOrNull)
+	console.log("15. Testing flowSerializer.ts...");
+	const { createEmptyFlow, DEFAULT_STYLE } = await bundleAndImport("src/core/flowModel.ts", "flowModel.mjs");
+	const { writeFlowXml, serializeFlowOrNull } = await bundleAndImport("src/core/flowSerializer.ts", "flowSerializer.mjs");
+	const emptyFlow = createEmptyFlow();
+	assert.equal(serializeFlowOrNull(emptyFlow), null, "empty default flow must serialize to null");
+	const sampleFlow = createEmptyFlow({ defaultFace: "serif", defaultSizePt: 13 });
+	sampleFlow.blocks = [
+		{
+			kind: "para",
+			para: {
+				runs: [{ text: "Title", style: { ...DEFAULT_STYLE } }],
+				align: "left",
+				indent: 0,
+				list: "none",
+				checked: false,
+				codeLang: null,
+				headingLevel: 1,
+				rule: false,
+				breakBefore: false,
+				breakToPage: null,
+				listStart: null,
+			},
+		},
+		{
+			kind: "para",
+			para: {
+				runs: [
+					{ text: "  indented\t", style: { ...DEFAULT_STYLE } },
+					{ text: "click", style: { ...DEFAULT_STYLE, bold: true, link: "https://example.com" } },
+				],
+				align: "left",
+				indent: 0,
+				list: "ordered",
+				checked: false,
+				codeLang: null,
+				headingLevel: 0,
+				rule: false,
+				breakBefore: false,
+				breakToPage: null,
+				listStart: 3,
+				quoteId: 1,
+				callout: "note",
+			},
+		},
+		{
+			kind: "table",
+			table: {
+				widths: [0.5, 0.5],
+				minHeightsPt: [0, 0],
+				style: { paddingPt: 4, lineColor: null, lineWidthPt: 0.75, borders: "all", headerRow: true, banded: false, tint: null },
+				width: 1,
+				cells: [
+					[[{ runs: [{ text: "A", style: { ...DEFAULT_STYLE } }], align: "left", indent: 0, list: "none", checked: false, codeLang: null, headingLevel: 0, rule: false, breakBefore: false, breakToPage: null, listStart: null }],
+					 [{ runs: [{ text: "B", style: { ...DEFAULT_STYLE } }], align: "left", indent: 0, list: "none", checked: false, codeLang: null, headingLevel: 0, rule: false, breakBefore: false, breakToPage: null, listStart: null }]],
+				],
+			},
+		},
+	];
+	const xml = writeFlowXml(sampleFlow);
+	assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+	assert.ok(xml.includes('xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"'));
+	assert.ok(xml.includes('xmlns:xlink="http://www.w3.org/1999/xlink"'));
+	assert.ok(xml.includes('xnotes:heading="1"'));
+	assert.ok(xml.includes('fo:font-size="26pt"'), "heading size should be spelled out for older readers");
+	assert.ok(xml.includes('<text:list xnotes:list="ordered">'));
+	assert.ok(xml.includes('text:start-value="3"'));
+	assert.ok(xml.includes('<text:a xlink:type="simple" xlink:href="https://example.com">'));
+	assert.ok(xml.includes('<text:s text:c="2"/>'));
+	assert.ok(xml.includes("<text:tab/>"));
+	assert.ok(xml.includes('xnotes:quote="1"'));
+	assert.ok(xml.includes('xnotes:callout="note"'));
+	assert.ok(xml.includes("<table:table-header-rows>"));
+	console.log("   OK");
+
+	// 16. Test flowMarkdown.ts round-trip
+	console.log("16. Testing flowMarkdown.ts round-trip...");
+	const { markdownToFlow, flowToMarkdown, normalizeCodeLang } = await bundleAndImport(
+		"src/core/flowMarkdown.ts",
+		"flowMarkdown.mjs",
+	);
+	assert.equal(normalizeCodeLang("js"), "javascript");
+	assert.equal(normalizeCodeLang("py"), "python");
+	assert.equal(normalizeCodeLang("ts"), "typescript");
+	const sampleMd = [
+		"# Lecture Notes",
+		"",
+		"Plain **bold** *italic* ~~strike~~ ==mark== `code` <u>under</u> [link](https://example.com) $x^2$ $$y^2$$",
+		"",
+		"- item 1",
+		"  - nested",
+		"- [x] done",
+		"- [ ] todo",
+		"",
+		"> [!TIP]",
+		"> Remember this",
+		"",
+		"```py",
+		"print('hi')",
+		"```",
+		"",
+		"| H1 | H2 |",
+		"| --- | --- |",
+		"| C1 | C2 |",
+		"",
+		"---",
+		"",
+		"\\pagebreak",
+		"Next page",
+	].join("\n");
+	const parsedMdFlow = markdownToFlow(sampleMd);
+	const mdXml = writeFlowXml(parsedMdFlow);
+	assert.ok(mdXml.includes('xnotes:code-lang="python"'));
+	assert.ok(mdXml.includes('xnotes:checked="true"'));
+	assert.ok(mdXml.includes('xnotes:math="true"'));
+	assert.ok(mdXml.includes('xnotes:math-display="true"'));
+	assert.ok(mdXml.includes('xnotes:rule="true"'));
+	assert.ok(mdXml.includes('fo:break-before="page"'));
+	assert.ok(mdXml.includes('xnotes:callout="tip"'));
+	const backMd = flowToMarkdown(parsedMdFlow);
+	assert.ok(backMd.includes("# Lecture Notes"));
+	assert.ok(backMd.includes("```python"));
+	assert.ok(backMd.includes("- [x] done"));
+	assert.ok(backMd.includes("\\pagebreak"));
+	assert.ok(backMd.includes("| H1 | H2 |"));
+	console.log("   OK");
+
+	// 17. Test Milestone 3 edits.ts (reorderPage, setPageStyle, setFlowXml)
+	console.log("17. Testing Milestone 3 edits.ts...");
+	const { shiftBookmarksForReorder, editLabel } = await bundleAndImport("src/core/edits.ts", "edits-m3.mjs");
+	const m3Doc = {
+		format: "xnote",
+		version: 1,
+		bookmarks: [
+			{ page: 0, label: "P0" },
+			{ page: 1, label: "P1" },
+			{ page: 2, label: "P2" },
+		],
+		pages: [
+			{ width: 100, height: 100, pdf_page: null, items: [], style: { pattern: "grid", template: "custom", params: { a: 1 } } },
+			{ width: 200, height: 200, pdf_page: null, items: [] },
+			{ width: 300, height: 300, pdf_page: null, items: [] },
+		],
+	};
+	const origM3Bms = structuredClone(m3Doc.bookmarks);
+	const fwdBms = shiftBookmarksForReorder(origM3Bms, 0, 2);
+	const reordFwd = { type: "reorderPage", fromIndex: 0, toIndex: 2, prevBookmarks: origM3Bms, nextBookmarks: fwdBms };
+	applyEdit(m3Doc, reordFwd);
+	assert.equal(m3Doc.pages[2].width, 100);
+	assert.equal(m3Doc.bookmarks[0].page, 2);
+	assert.equal(m3Doc.bookmarks[1].page, 0);
+	assert.equal(m3Doc.bookmarks[2].page, 1);
+	revertEdit(m3Doc, reordFwd);
+	assert.equal(m3Doc.pages[0].width, 100);
+	assert.deepEqual(m3Doc.bookmarks, origM3Bms);
+
+	const styleEdit = {
+		type: "setPageStyle",
+		target: "page",
+		pageIndex: 0,
+		prevStyle: structuredClone(m3Doc.pages[0].style),
+		nextStyle: { ...structuredClone(m3Doc.pages[0].style), page_color: [20, 20, 20, 255] },
+	};
+	applyEdit(m3Doc, styleEdit);
+	assert.deepEqual(m3Doc.pages[0].style.page_color, [20, 20, 20, 255]);
+	assert.deepEqual(m3Doc.pages[0].style.params, { a: 1 }, "unknown style keys must be preserved");
+	revertEdit(m3Doc, styleEdit);
+	assert.equal(m3Doc.pages[0].style.page_color, undefined);
+
+	const docStyleEdit = {
+		type: "setPageStyle",
+		target: "document",
+		prevStyle: undefined,
+		nextStyle: { pattern: "lines", spacing: 48 },
+	};
+	applyEdit(m3Doc, docStyleEdit);
+	assert.deepEqual(m3Doc.style, { pattern: "lines", spacing: 48 });
+	revertEdit(m3Doc, docStyleEdit);
+	assert.equal(m3Doc.style, undefined);
+	assert.equal(editLabel({ type: "setFlowXml", prevFlowXml: null, nextFlowXml: "<x/>" }), "Edit flowing text");
+	console.log("   OK");
+
+	// 18. Test XNoteEditorProvider Milestone 3 lifecycle (setFlowXml, reorderPage, setPageStyle)
+	console.log("18. Testing XNoteEditorProvider Milestone 3 lifecycle...");
+	fsStore.set(noteUri.toString(), origZip);
+	let providerM3 = null;
+	const m3Vscode = {
+		...lifecycleVscode,
+		window: {
+			...lifecycleVscode.window,
+			registerCustomEditorProvider(_vt, provider) {
+				providerM3 = provider;
+				return { dispose() {} };
+			},
+		},
+	};
+	const origLoad4 = Module._load;
+	Module._load = function (request, parent, isMain) {
+		if (request === "vscode") return m3Vscode;
+		return origLoad4.call(this, request, parent, isMain);
+	};
+	try {
+		const extPath = path.join(root, "dist/extension.js");
+		const require = Module.createRequire(import.meta.url);
+		delete require.cache[require.resolve(extPath)];
+		const ext = require(extPath);
+		ext.activate({
+			extensionUri: { fsPath: root, path: root.replace(/\\/g, "/") },
+			subscriptions: [],
+		});
+		const events = [];
+		providerM3.onDidChangeCustomDocument((ev) => events.push(ev));
+		const doc3 = await providerM3.openCustomDocument(noteUri, { backupId: undefined }, { isCancellationRequested: false });
+		let onMsg = null;
+		let onDisp = null;
+		providerM3.resolveCustomEditor(doc3, {
+			webview: {
+				cspSource: "vscode-resource:",
+				options: {},
+				html: "",
+				asWebviewUri: (u) => u,
+				postMessage: async () => true,
+				onDidReceiveMessage: (cb) => {
+					onMsg = cb;
+					return { dispose() {} };
+				},
+			},
+			onDidDispose: (cb) => {
+				onDisp = cb;
+			},
+		});
+		const oldXml = doc3.archive.flowXml;
+		const newXml = writeFlowXml(parsedMdFlow);
+		onMsg({ type: "edit", edit: { type: "setFlowXml", prevFlowXml: oldXml, nextFlowXml: newXml } });
+		assert.equal(events.length, 1);
+		assert.equal(doc3.archive.flowXml, newXml);
+		events[0].undo();
+		assert.equal(doc3.archive.flowXml, oldXml);
+		events[0].redo();
+		assert.equal(doc3.archive.flowXml, newXml);
+
+		onMsg({ type: "edit", edit: { type: "setPageStyle", target: "document", prevStyle: undefined, nextStyle: { pattern: "dots", spacing: 32 } } });
+		assert.equal(events.length, 2);
+		assert.deepEqual(doc3.archive.manifest.style, { pattern: "dots", spacing: 32 });
+
+		await providerM3.saveCustomDocument(doc3, { isCancellationRequested: false });
+		const saved3 = readXNoteArchive(fsStore.get(noteUri.toString()));
+		assert.equal(saved3.flowXml, newXml);
+		assert.deepEqual(saved3.manifest.style, { pattern: "dots", spacing: 32 });
+
+		// Setting flowXml to null removes flow.xml entry from saved ZIP
+		onMsg({ type: "edit", edit: { type: "setFlowXml", prevFlowXml: newXml, nextFlowXml: null } });
+		await providerM3.saveCustomDocument(doc3, { isCancellationRequested: false });
+		const savedNull = readXNoteArchive(fsStore.get(noteUri.toString()));
+		assert.equal(savedNull.flowXml, null);
+
+		onDisp?.();
+	} finally {
+		Module._load = origLoad4;
+	}
+	console.log("   OK");
+
 	console.log("\nAll smoke tests passed!");
 } finally {
 	fs.rmSync(tmpDir, { recursive: true, force: true });

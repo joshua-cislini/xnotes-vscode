@@ -16,10 +16,19 @@ import {
 	revertEdit,
 	shiftBookmarksForDelete,
 	shiftBookmarksForInsert,
+	shiftBookmarksForReorder,
 	type XNoteEdit,
 } from "../core/edits.ts";
-import { flowMath, isEmptyFlow } from "../core/flow.ts";
+import {
+	DEFAULT_MARGIN_MM,
+	DEFAULT_SIZE_PT,
+	flowMath,
+	isEmptyFlow,
+	parseFlowXml,
+} from "../core/flow.ts";
 import { layoutFlow, type PageFlow } from "../core/flowLayout.ts";
+import { flowToMarkdown, markdownToFlow } from "../core/flowMarkdown.ts";
+import { serializeFlowOrNull } from "../core/flowSerializer.ts";
 import {
 	findTopmostItemAt,
 	itemIntersectsRect,
@@ -30,7 +39,7 @@ import {
 	type Bounds,
 } from "../core/geometry.ts";
 import { eraseStrokeByCircle, findHitStrokeIndices } from "../core/hitTest.ts";
-import type { ImageItem, Item, Manifest, Rgba, ShapeItem, StrokeItem, TextAlign, TextItem } from "../core/manifestTypes.ts";
+import type { ImageItem, Item, Manifest, PageStyle, Rgba, ShapeItem, StrokeItem, TextAlign, TextItem } from "../core/manifestTypes.ts";
 import { MathSetter } from "../core/math.ts";
 import { parseXNote, parseXNoteFromParts } from "../core/parser.ts";
 import { clearImageCache, renderPage, renderShape, renderStroke, type PdfSource } from "../core/renderer.ts";
@@ -264,6 +273,8 @@ const ICONS = {
 	redo: () => makeIcon("M21 7v6h-6M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"),
 	addPage: () => makeIcon("M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M12 18v-6M9 15h6"),
 	deletePage: () => makeIcon("M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M9 15h6"),
+	pageStyle: () => makeIcon("M4 5h16M4 12h16M4 19h16M8 5v14M16 5v14"),
+	flow: () => makeIcon("M4 6h16M4 10h16M4 14h10M4 18h14"),
 	reload: () => makeIcon("M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5"),
 };
 
@@ -316,6 +327,30 @@ export class XNoteViewer {
 	private readonly redoBtn: HTMLButtonElement;
 	private readonly addPageBtn: HTMLButtonElement;
 	private readonly deletePageBtn: HTMLButtonElement;
+	private readonly pageTriggerBtn: HTMLButtonElement;
+	private readonly pagePopover: HTMLElement;
+	private readonly dupPageBtn: HTMLButtonElement;
+	private readonly movePageUpBtn: HTMLButtonElement;
+	private readonly movePageDownBtn: HTMLButtonElement;
+	private readonly styleScopeSelect: HTMLSelectElement;
+	private readonly paperPatternSelect: HTMLSelectElement;
+	private readonly paperSpacingInput: HTMLInputElement;
+	private readonly paperSpacingLabel: HTMLElement;
+	private readonly paperColorPicker: HTMLInputElement;
+	private readonly rulingColorPicker: HTMLInputElement;
+	private readonly rulingAlphaInput: HTMLInputElement;
+	private readonly rulingAlphaLabel: HTMLElement;
+	private readonly flowToggleBtn: HTMLButtonElement;
+	private readonly flowPanel: HTMLElement;
+	private readonly flowStatusBadge: HTMLElement;
+	private readonly flowApplyBtn: HTMLButtonElement;
+	private readonly flowDiscardBtn: HTMLButtonElement;
+	private readonly flowFaceSelect: HTMLSelectElement;
+	private readonly flowSizeInput: HTMLInputElement;
+	private readonly flowMarginInput: HTMLInputElement;
+	private readonly flowAutoColorCheck: HTMLInputElement;
+	private readonly flowColorPicker: HTMLInputElement;
+	private readonly flowTextarea: HTMLTextAreaElement;
 
 	// Style popover elements
 	private readonly tipGroup: HTMLElement;
@@ -352,6 +387,10 @@ export class XNoteViewer {
 	private readonly sizeValueLabel: HTMLElement;
 
 	private doc: XNoteDocument | null = null;
+	private rawFlowXml: string | null = null;
+	private flowDraftDirty = false;
+	private flowPreviewTimer: number | null = null;
+	private flowPanelOpen = false;
 	private assetUrls = new Map<string, string>();
 	private pdf: PdfDocument | null = null;
 	private workerBlobUrl: string | null = null;
@@ -843,12 +882,171 @@ export class XNoteViewer {
 
 		addSep();
 
-		// Group 4: Pages
-		const pagesGroup = addGroup("Pages");
+		// Group 4: Pages & Paper
+		const pagesGroup = addGroup("Pages and Paper");
 		this.addPageBtn = mkBtn(pagesGroup, ICONS.addPage(), "Add blank page after current", () => this.addPage(), "xnote-icon-btn");
 		this.deletePageBtn = mkBtn(pagesGroup, ICONS.deletePage(), "Delete current page", () => this.deleteCurrentPage(), "xnote-icon-btn");
+		this.pageTriggerBtn = document.createElement("button");
+		this.pageTriggerBtn.type = "button";
+		this.pageTriggerBtn.className = "xnote-btn xnote-icon-btn";
+		this.pageTriggerBtn.appendChild(ICONS.pageStyle());
+		this.pageTriggerBtn.title = "Page actions and paper style";
+		this.pageTriggerBtn.setAttribute("aria-label", "Page actions and paper style");
+		this.pageTriggerBtn.setAttribute("popovertarget", "xnote-page-popover");
+		this.pageTriggerBtn.setAttribute("aria-expanded", "false");
+		pagesGroup.appendChild(this.pageTriggerBtn);
 		this.addPageBtn.setAttribute("aria-disabled", "true");
 		this.deletePageBtn.setAttribute("aria-disabled", "true");
+
+		addSep();
+
+		// Flow Text panel toggle
+		const flowGroup = addGroup("Flowing Text");
+		this.flowToggleBtn = mkBtn(flowGroup, ICONS.flow(), "Toggle Flowing Text editor (F)", () => this.toggleFlowPanel(), "xnote-icon-btn");
+		this.flowToggleBtn.setAttribute("aria-pressed", "false");
+
+		// Page & Paper popover
+		const pagePopover = document.createElement("div");
+		pagePopover.id = "xnote-page-popover";
+		pagePopover.setAttribute("popover", "auto");
+		pagePopover.className = "xnote-popover";
+		this.pagePopover = pagePopover;
+
+		const pgActionsSec = document.createElement("div");
+		pgActionsSec.className = "xnote-pop-section";
+		const pgActionsLbl = document.createElement("div");
+		pgActionsLbl.className = "xnote-pop-label";
+		pgActionsLbl.textContent = "Page Actions";
+		const pgActionsGrid = document.createElement("div");
+		pgActionsGrid.className = "xnote-seg-row";
+		this.dupPageBtn = mkBtn(pgActionsGrid, "Duplicate", "Duplicate current page", () => this.duplicateCurrentPage(), "xnote-tip-btn");
+		this.movePageUpBtn = mkBtn(pgActionsGrid, "Move Up", "Move page earlier", () => this.moveCurrentPage(-1), "xnote-tip-btn");
+		this.movePageDownBtn = mkBtn(pgActionsGrid, "Move Down", "Move page later", () => this.moveCurrentPage(1), "xnote-tip-btn");
+		mkBtn(pgActionsGrid, "Add Blank", "Add blank page after current", () => this.addPage(), "xnote-tip-btn");
+		pgActionsSec.append(pgActionsLbl, pgActionsGrid);
+		pagePopover.appendChild(pgActionsSec);
+
+		const paperSec = document.createElement("div");
+		paperSec.className = "xnote-pop-section";
+		const scopeRow = document.createElement("div");
+		scopeRow.className = "xnote-pop-header";
+		const scopeLbl = document.createElement("span");
+		scopeLbl.className = "xnote-pop-label";
+		scopeLbl.textContent = "Paper & Ruling";
+		this.styleScopeSelect = document.createElement("select");
+		this.styleScopeSelect.className = "xnote-select";
+		this.styleScopeSelect.setAttribute("aria-label", "Style scope");
+		this.styleScopeSelect.innerHTML = '<option value="page">This page</option><option value="document">All pages</option>';
+		this.styleScopeSelect.addEventListener("change", () => this.syncPageStyleUi());
+		scopeRow.append(scopeLbl, this.styleScopeSelect);
+
+		const patternRow = document.createElement("div");
+		patternRow.className = "xnote-pop-header";
+		const patLbl = document.createElement("span");
+		patLbl.textContent = "Pattern";
+		this.paperPatternSelect = document.createElement("select");
+		this.paperPatternSelect.className = "xnote-select";
+		this.paperPatternSelect.setAttribute("aria-label", "Paper pattern");
+		this.paperPatternSelect.addEventListener("change", () => {
+			const val = this.paperPatternSelect.value;
+			this.applyPageStylePatch(val === "inherit" ? { pattern: undefined, template: undefined } : { pattern: val, template: undefined });
+		});
+		patternRow.append(patLbl, this.paperPatternSelect);
+
+		const spHeader = document.createElement("div");
+		spHeader.className = "xnote-pop-header";
+		const spTitle = document.createElement("span");
+		spTitle.textContent = "Spacing";
+		this.paperSpacingLabel = document.createElement("span");
+		this.paperSpacingLabel.className = "xnote-pop-value";
+		spHeader.append(spTitle, this.paperSpacingLabel);
+		this.paperSpacingInput = document.createElement("input");
+		this.paperSpacingInput.type = "range";
+		this.paperSpacingInput.min = "16";
+		this.paperSpacingInput.max = "160";
+		this.paperSpacingInput.step = "4";
+		this.paperSpacingInput.setAttribute("aria-label", "Ruling spacing");
+		this.paperSpacingInput.addEventListener("change", () => {
+			this.applyPageStylePatch({ spacing: Number(this.paperSpacingInput.value) });
+		});
+		this.paperSpacingInput.addEventListener("input", () => {
+			this.paperSpacingLabel.textContent = `${this.paperSpacingInput.value}px`;
+		});
+
+		const paperColorRow = document.createElement("div");
+		paperColorRow.className = "xnote-pop-header";
+		paperColorRow.appendChild(Object.assign(document.createElement("span"), { textContent: "Paper color" }));
+		const paperColorCtrls = document.createElement("div");
+		paperColorCtrls.className = "xnote-pop-color-actions";
+		for (const hex of ["#ffffff", "#fbf6e8", "#eef0f3", "#1e1f26", "#0d0c14"]) {
+			const sw = document.createElement("button");
+			sw.type = "button";
+			sw.className = "xnote-paper-swatch";
+			sw.style.backgroundColor = hex;
+			sw.title = hex;
+			sw.setAttribute("aria-label", `Paper color ${hex}`);
+			sw.addEventListener("click", () => {
+				const c = hexToRgba(hex);
+				if (c) this.applyPageStylePatch({ page_color: c });
+			});
+			paperColorCtrls.appendChild(sw);
+		}
+		this.paperColorPicker = document.createElement("input");
+		this.paperColorPicker.type = "color";
+		this.paperColorPicker.className = "xnote-color-input";
+		this.paperColorPicker.setAttribute("aria-label", "Custom paper color");
+		this.paperColorPicker.addEventListener("change", () => {
+			const c = hexToRgba(this.paperColorPicker.value);
+			if (c) this.applyPageStylePatch({ page_color: c });
+		});
+		paperColorCtrls.appendChild(this.paperColorPicker);
+		paperColorRow.appendChild(paperColorCtrls);
+
+		const ruleColorRow = document.createElement("div");
+		ruleColorRow.className = "xnote-pop-header";
+		ruleColorRow.appendChild(Object.assign(document.createElement("span"), { textContent: "Ruling color" }));
+		const ruleColorCtrls = document.createElement("div");
+		ruleColorCtrls.className = "xnote-pop-color-actions";
+		this.rulingColorPicker = document.createElement("input");
+		this.rulingColorPicker.type = "color";
+		this.rulingColorPicker.className = "xnote-color-input";
+		this.rulingColorPicker.setAttribute("aria-label", "Ruling color");
+		this.rulingColorPicker.addEventListener("change", () => {
+			const c = hexToRgba(this.rulingColorPicker.value, Math.round((Number(this.rulingAlphaInput.value) / 100) * 255));
+			if (c) this.applyPageStylePatch({ pattern_color: c });
+		});
+		this.rulingAlphaLabel = document.createElement("span");
+		this.rulingAlphaLabel.className = "xnote-pop-value";
+		ruleColorCtrls.append(this.rulingColorPicker, this.rulingAlphaLabel);
+		ruleColorRow.appendChild(ruleColorCtrls);
+
+		this.rulingAlphaInput = document.createElement("input");
+		this.rulingAlphaInput.type = "range";
+		this.rulingAlphaInput.min = "15";
+		this.rulingAlphaInput.max = "100";
+		this.rulingAlphaInput.step = "5";
+		this.rulingAlphaInput.setAttribute("aria-label", "Ruling opacity");
+		this.rulingAlphaInput.addEventListener("input", () => {
+			this.rulingAlphaLabel.textContent = `${this.rulingAlphaInput.value}%`;
+		});
+		this.rulingAlphaInput.addEventListener("change", () => {
+			const c = hexToRgba(this.rulingColorPicker.value, Math.round((Number(this.rulingAlphaInput.value) / 100) * 255));
+			if (c) this.applyPageStylePatch({ pattern_color: c });
+		});
+
+		paperSec.append(scopeRow, patternRow, spHeader, this.paperSpacingInput, paperColorRow, ruleColorRow, this.rulingAlphaInput);
+		pagePopover.appendChild(paperSec);
+
+		pagePopover.addEventListener("toggle", (e) => {
+			const open = (e as ToggleEvent).newState === "open";
+			this.pageTriggerBtn.setAttribute("aria-expanded", String(open));
+			if (open) {
+				this.syncPageStyleUi();
+				if (!CSS.supports("position-area", "block-end")) {
+					this.positionPopoverFallback(this.pageTriggerBtn, this.pagePopover);
+				}
+			}
+		});
 
 		const spacer = document.createElement("div");
 		spacer.className = "xnote-toolbar-spacer";
@@ -875,6 +1073,10 @@ export class XNoteViewer {
 		this.statusEl.setAttribute("role", "status");
 		this.statusEl.setAttribute("aria-live", "polite");
 
+		// Workspace wrapper (pages + docked Flow Text panel)
+		const workspace = document.createElement("div");
+		workspace.className = "xnote-workspace";
+
 		this.pagesEl = document.createElement("div");
 		this.pagesEl.id = "xnote-pages-region";
 		this.pagesEl.className = "xnote-pages tool-hand";
@@ -884,20 +1086,142 @@ export class XNoteViewer {
 		loading.textContent = "Loading note...";
 		this.pagesEl.appendChild(loading);
 
+		// Flow Text side panel
+		const flowPanel = document.createElement("aside");
+		flowPanel.className = "xnote-flow-panel";
+		flowPanel.setAttribute("aria-label", "Flowing Text Editor");
+		flowPanel.hidden = true;
+		this.flowPanel = flowPanel;
+
+		const flowHeader = document.createElement("div");
+		flowHeader.className = "xnote-flow-header";
+		const flowTitleWrap = document.createElement("div");
+		flowTitleWrap.className = "xnote-flow-title-wrap";
+		flowTitleWrap.appendChild(Object.assign(document.createElement("strong"), { textContent: "Flowing Text" }));
+		this.flowStatusBadge = document.createElement("span");
+		this.flowStatusBadge.className = "xnote-flow-badge";
+		this.flowStatusBadge.textContent = "Synced";
+		flowTitleWrap.appendChild(this.flowStatusBadge);
+		const flowHeadBtns = document.createElement("div");
+		flowHeadBtns.className = "xnote-group";
+		this.flowApplyBtn = mkBtn(flowHeadBtns, "Apply", "Apply flowing text (Ctrl+Enter)", () => this.applyFlowDraft(), "xnote-mini-btn xnote-btn-primary");
+		this.flowDiscardBtn = mkBtn(flowHeadBtns, "Discard", "Discard unsaved draft", () => this.discardFlowDraft(), "xnote-mini-btn");
+		mkBtn(flowHeadBtns, "×", "Close Flowing Text panel", () => this.toggleFlowPanel(false), "xnote-mini-btn");
+		flowHeader.append(flowTitleWrap, flowHeadBtns);
+
+		const flowDefaults = document.createElement("div");
+		flowDefaults.className = "xnote-flow-defaults";
+		this.flowFaceSelect = document.createElement("select");
+		this.flowFaceSelect.className = "xnote-select";
+		this.flowFaceSelect.setAttribute("aria-label", "Default flow font");
+		for (const f of [
+			{ id: "sans", name: "Sans" },
+			{ id: "serif", name: "Serif" },
+			{ id: "mono", name: "Mono" },
+			{ id: "hand", name: "Hand" },
+		]) {
+			const opt = document.createElement("option");
+			opt.value = f.id;
+			opt.textContent = f.name;
+			this.flowFaceSelect.appendChild(opt);
+		}
+		this.flowSizeInput = document.createElement("input");
+		this.flowSizeInput.type = "number";
+		this.flowSizeInput.min = "8";
+		this.flowSizeInput.max = "36";
+		this.flowSizeInput.className = "xnote-flow-num";
+		this.flowSizeInput.title = "Default font size (pt)";
+		this.flowSizeInput.setAttribute("aria-label", "Default flow font size in pt");
+		this.flowMarginInput = document.createElement("input");
+		this.flowMarginInput.type = "number";
+		this.flowMarginInput.min = "5";
+		this.flowMarginInput.max = "40";
+		this.flowMarginInput.className = "xnote-flow-num";
+		this.flowMarginInput.title = "Margins (mm)";
+		this.flowMarginInput.setAttribute("aria-label", "Flow margins in mm");
+		const autoWrap = document.createElement("label");
+		autoWrap.className = "xnote-pop-check";
+		this.flowAutoColorCheck = document.createElement("input");
+		this.flowAutoColorCheck.type = "checkbox";
+		this.flowAutoColorCheck.checked = true;
+		autoWrap.append(this.flowAutoColorCheck, document.createTextNode("Auto"));
+		this.flowColorPicker = document.createElement("input");
+		this.flowColorPicker.type = "color";
+		this.flowColorPicker.className = "xnote-color-input";
+		this.flowColorPicker.value = "#1a1726";
+		this.flowColorPicker.setAttribute("aria-label", "Default flow text color");
+
+		const scheduleFlowChange = () => this.onFlowDraftChanged();
+		this.flowFaceSelect.addEventListener("change", scheduleFlowChange);
+		this.flowSizeInput.addEventListener("input", scheduleFlowChange);
+		this.flowMarginInput.addEventListener("input", scheduleFlowChange);
+		this.flowAutoColorCheck.addEventListener("change", () => {
+			this.flowColorPicker.disabled = this.flowAutoColorCheck.checked;
+			this.onFlowDraftChanged();
+		});
+		this.flowColorPicker.addEventListener("input", () => {
+			this.flowAutoColorCheck.checked = false;
+			this.onFlowDraftChanged();
+		});
+		flowDefaults.append(
+			this.flowFaceSelect,
+			this.flowSizeInput,
+			Object.assign(document.createElement("span"), { className: "xnote-pop-value", textContent: "pt" }),
+			this.flowMarginInput,
+			Object.assign(document.createElement("span"), { className: "xnote-pop-value", textContent: "mm" }),
+			autoWrap,
+			this.flowColorPicker,
+		);
+
+		const flowSnippets = document.createElement("div");
+		flowSnippets.className = "xnote-flow-snippets";
+		const snippets: Array<[string, string, string]> = [
+			["H1", "# ", ""],
+			["H2", "## ", ""],
+			["B", "**", "**"],
+			["I", "*", "*"],
+			["Code", "`", "`"],
+			["Math", "$", "$"],
+			["List", "- ", ""],
+			["Check", "- [ ] ", ""],
+			["Table", "\n| Col 1 | Col 2 |\n| --- | --- |\n| A | B |\n", ""],
+			["Break", "\n\\pagebreak\n", ""],
+		];
+		for (const [label, pre, post] of snippets) {
+			mkBtn(flowSnippets, label, `Insert ${label}`, () => this.insertFlowSnippet(pre, post), "xnote-mini-btn");
+		}
+
+		this.flowTextarea = document.createElement("textarea");
+		this.flowTextarea.className = "xnote-flow-textarea";
+		this.flowTextarea.placeholder = "Write flowing note text in Markdown...\n\n# Heading\n- Bullet item\n- [x] Done\n$E = mc^2$";
+		this.flowTextarea.setAttribute("aria-label", "Flowing text Markdown editor");
+		this.flowTextarea.addEventListener("input", () => this.onFlowDraftChanged());
+		this.flowTextarea.addEventListener("keydown", (e) => {
+			if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+				e.preventDefault();
+				this.applyFlowDraft();
+			}
+		});
+
+		flowPanel.append(flowHeader, flowDefaults, flowSnippets, this.flowTextarea);
+		workspace.append(this.pagesEl, flowPanel);
+
 		this.eraserCursor = document.createElement("div");
 		this.eraserCursor.className = "xnote-eraser-cursor";
 		this.eraserCursor.hidden = true;
 
 		container.appendChild(bar);
 		container.appendChild(popover);
+		container.appendChild(pagePopover);
 		container.appendChild(this.fileInput);
-		container.appendChild(this.pagesEl);
+		container.appendChild(workspace);
 		container.appendChild(this.eraserCursor);
 		container.appendChild(this.statusEl);
 		this.root.replaceChildren(container);
 
 		this.installFocusgroupFallback();
 		this.syncStyleUi();
+		this.syncFlowBadge();
 
 		window.addEventListener("resize", () => {
 			if (this.fit) this.applyZoom();
@@ -915,12 +1239,12 @@ export class XNoteViewer {
 		this.setupKeyboard();
 	}
 
-	private positionPopoverFallback(): void {
-		const t = this.styleTriggerBtn.getBoundingClientRect();
-		const m = this.stylePopover.getBoundingClientRect();
+	private positionPopoverFallback(trigger: HTMLElement = this.styleTriggerBtn, pop: HTMLElement = this.stylePopover): void {
+		const t = trigger.getBoundingClientRect();
+		const m = pop.getBoundingClientRect();
 		const below = t.bottom + m.height + 6 <= window.innerHeight;
-		this.stylePopover.style.top = `${Math.max(4, below ? t.bottom + 4 : t.top - m.height - 4)}px`;
-		this.stylePopover.style.left = `${Math.max(4, Math.min(t.left, window.innerWidth - m.width - 4))}px`;
+		pop.style.top = `${Math.max(4, below ? t.bottom + 4 : t.top - m.height - 4)}px`;
+		pop.style.left = `${Math.max(4, Math.min(t.left, window.innerWidth - m.width - 4))}px`;
 	}
 
 	private installFocusgroupFallback(): void {
@@ -1223,6 +1547,10 @@ export class XNoteViewer {
 		const count = this.doc?.manifest.pages.length ?? 0;
 		this.addPageBtn.setAttribute("aria-disabled", String(count === 0));
 		this.deletePageBtn.setAttribute("aria-disabled", String(count <= 1));
+		this.pageTriggerBtn.setAttribute("aria-disabled", String(count === 0));
+		this.dupPageBtn.setAttribute("aria-disabled", String(count === 0));
+		this.movePageUpBtn.setAttribute("aria-disabled", String(count <= 1 || this.activePageIndex <= 0));
+		this.movePageDownBtn.setAttribute("aria-disabled", String(count <= 1 || this.activePageIndex >= count - 1));
 		if (count === 0) {
 			this.pageCountEl.textContent = "";
 		} else if (count === 1) {
@@ -2676,6 +3004,7 @@ export class XNoteViewer {
 			else if (k === "e" || k === "5") this.setTool("eraser");
 			else if (k === "s" || k === "6") this.setTool("shape");
 			else if (k === "t" || k === "7") this.setTool("text");
+			else if (k === "f") this.toggleFlowPanel();
 		});
 
 		window.addEventListener("keyup", (e: KeyboardEvent) => {
@@ -2691,6 +3020,263 @@ export class XNoteViewer {
 				this.updateCursorMode();
 			}
 		});
+	}
+
+	// ── Page Actions & Paper Style ───────────────────────────────────────────
+
+	private duplicateCurrentPage(): void {
+		if (!this.doc) return;
+		this.clearSelection();
+		const srcIdx = Math.min(Math.max(0, this.activePageIndex), this.doc.manifest.pages.length - 1);
+		const copy = structuredClone(this.doc.manifest.pages[srcIdx]);
+		const insertAt = srcIdx + 1;
+		const prevBookmarks = this.doc.manifest.bookmarks ? structuredClone(this.doc.manifest.bookmarks) : undefined;
+		const nextBookmarks = shiftBookmarksForInsert(this.doc.manifest.bookmarks, insertAt);
+		const edit: XNoteEdit = { type: "addPage", pageIndex: insertAt, page: copy, prevBookmarks, nextBookmarks };
+		applyEdit(this.doc.manifest, edit);
+		this.activePageIndex = insertAt;
+		void this.syncPageAdditionOrDeletion("add", insertAt);
+		this.options.onEdit(edit);
+		this.announce(`Duplicated page ${srcIdx + 1}`);
+	}
+
+	private moveCurrentPage(delta: -1 | 1): void {
+		if (!this.doc) return;
+		const count = this.doc.manifest.pages.length;
+		const fromIndex = Math.min(Math.max(0, this.activePageIndex), count - 1);
+		const toIndex = fromIndex + delta;
+		if (toIndex < 0 || toIndex >= count) return;
+		this.clearSelection();
+		const prevBookmarks = this.doc.manifest.bookmarks ? structuredClone(this.doc.manifest.bookmarks) : undefined;
+		const nextBookmarks = shiftBookmarksForReorder(this.doc.manifest.bookmarks, fromIndex, toIndex);
+		const edit: XNoteEdit = { type: "reorderPage", fromIndex, toIndex, prevBookmarks, nextBookmarks };
+		applyEdit(this.doc.manifest, edit);
+		this.activePageIndex = toIndex;
+		void this.syncPageReorder(fromIndex, toIndex);
+		this.options.onEdit(edit);
+		this.announce(`Moved page to position ${toIndex + 1}`);
+	}
+
+	private async syncPageReorder(fromIndex: number, toIndex: number): Promise<void> {
+		if (!this.doc) return;
+		const hasFlow = Boolean(this.doc.flow && !isEmptyFlow(this.doc.flow));
+		if (hasFlow) {
+			const seq = ++this.loadSeq;
+			await this.layoutText(seq);
+			if (seq !== this.loadSeq) return;
+			await this.renderAll(seq, false);
+			return;
+		}
+		if (fromIndex >= 0 && fromIndex < this.pageRefs.length && toIndex >= 0 && toIndex < this.pageRefs.length) {
+			const [movedRef] = this.pageRefs.splice(fromIndex, 1);
+			this.pageRefs.splice(toIndex, 0, movedRef);
+			const before = this.pageRefs[toIndex + 1]?.wrap ?? null;
+			this.pagesEl.insertBefore(movedRef.wrap, before);
+			this.reindexPages();
+			movedRef.wrap.scrollIntoView?.({ block: "nearest" });
+		}
+		this.updatePageControls();
+	}
+
+	private syncPageStyleUi(): void {
+		if (!this.doc) return;
+		const scope = this.styleScopeSelect.value as "page" | "document";
+		const page = this.doc.manifest.pages[this.activePageIndex];
+		const docStyle = this.doc.manifest.style;
+		const activeStyle = scope === "page" ? page?.style : docStyle;
+		const effectivePattern = activeStyle?.pattern ?? (activeStyle?.template ? "custom" : undefined);
+
+		this.paperPatternSelect.replaceChildren();
+		const addOpt = (val: string, label: string) => {
+			const opt = document.createElement("option");
+			opt.value = val;
+			opt.textContent = label;
+			this.paperPatternSelect.appendChild(opt);
+		};
+		if (scope === "page") addOpt("inherit", "Inherit");
+		addOpt("none", "None (Blank)");
+		addOpt("lines", "Lines");
+		addOpt("grid", "Grid");
+		addOpt("dots", "Dots");
+		if (effectivePattern === "custom") addOpt("custom", "Custom template");
+
+		this.paperPatternSelect.value =
+			scope === "page" && !activeStyle?.pattern && !activeStyle?.template
+				? "inherit"
+				: effectivePattern ?? "none";
+
+		const spacing = activeStyle?.spacing ?? docStyle?.spacing ?? 64;
+		this.paperSpacingInput.value = String(Math.min(160, Math.max(16, Math.round(spacing))));
+		this.paperSpacingLabel.textContent = `${this.paperSpacingInput.value}px`;
+
+		const paperColor = activeStyle?.page_color ?? docStyle?.page_color ?? [255, 255, 255, 255];
+		this.paperColorPicker.value = rgbaToHex(paperColor);
+
+		const ruleColor = activeStyle?.pattern_color ?? docStyle?.pattern_color ?? [150, 150, 150, 128];
+		this.rulingColorPicker.value = rgbaToHex(ruleColor);
+		const alphaPct = Math.round(((ruleColor[3] ?? 128) / 255) * 100);
+		this.rulingAlphaInput.value = String(Math.min(100, Math.max(15, alphaPct)));
+		this.rulingAlphaLabel.textContent = `${this.rulingAlphaInput.value}%`;
+	}
+
+	private applyPageStylePatch(patch: Partial<PageStyle>): void {
+		if (!this.doc) return;
+		const target = this.styleScopeSelect.value as "page" | "document";
+		const pageIndex = target === "page" ? this.activePageIndex : undefined;
+		const obj = target === "document" ? this.doc.manifest : this.doc.manifest.pages[this.activePageIndex];
+		if (!obj) return;
+
+		const prevStyle = obj.style ? structuredClone(obj.style) : undefined;
+		const nextObj: PageStyle = obj.style ? structuredClone(obj.style) : {};
+		for (const [k, v] of Object.entries(patch)) {
+			if (v === undefined) delete nextObj[k];
+			else nextObj[k] = structuredClone(v);
+		}
+		const nextStyle = Object.keys(nextObj).length > 0 ? nextObj : undefined;
+		const edit: XNoteEdit = {
+			type: "setPageStyle",
+			target,
+			pageIndex,
+			prevStyle,
+			nextStyle,
+			label: target === "document" ? "Change note paper style" : "Change page style",
+		};
+		applyEdit(this.doc.manifest, edit);
+		this.syncPageStyleUi();
+		if (target === "document") {
+			const seq = ++this.loadSeq;
+			void this.renderAll(seq, false);
+		} else if (pageIndex !== undefined) {
+			void this.renderSinglePage(pageIndex);
+		}
+		this.options.onEdit(edit);
+		this.announce("Paper style updated");
+	}
+
+	// ── Flowing Text Side Panel ──────────────────────────────────────────────
+
+	private toggleFlowPanel(force?: boolean): void {
+		const next = force ?? !this.flowPanelOpen;
+		this.flowPanelOpen = next;
+		this.flowPanel.hidden = !next;
+		this.flowToggleBtn.setAttribute("aria-pressed", String(next));
+		if (next) {
+			if (!this.flowDraftDirty) this.syncFlowPanelFromDoc();
+			requestAnimationFrame(() => this.flowTextarea.focus());
+		}
+		if (this.fit) requestAnimationFrame(() => this.applyZoom());
+	}
+
+	private syncFlowBadge(): void {
+		this.flowStatusBadge.textContent = this.flowDraftDirty ? "Draft" : "Synced";
+		this.flowStatusBadge.classList.toggle("is-dirty", this.flowDraftDirty);
+		this.flowApplyBtn.setAttribute("aria-disabled", String(!this.flowDraftDirty || !this.doc));
+		this.flowDiscardBtn.setAttribute("aria-disabled", String(!this.flowDraftDirty));
+	}
+
+	private syncFlowPanelFromDoc(): void {
+		const flow = this.doc?.flow ?? null;
+		this.flowTextarea.value = flow ? flowToMarkdown(flow) : "";
+		this.flowFaceSelect.value = flow?.defaultFace ?? "sans";
+		this.flowSizeInput.value = String(flow?.defaultSizePt ?? DEFAULT_SIZE_PT);
+		this.flowMarginInput.value = String(flow?.margins.leftMm ?? DEFAULT_MARGIN_MM);
+		const auto = !flow?.defaultColor;
+		this.flowAutoColorCheck.checked = auto;
+		this.flowColorPicker.disabled = auto;
+		if (flow?.defaultColor) {
+			this.flowColorPicker.value = rgbaToHex(flow.defaultColor);
+		}
+		this.flowDraftDirty = false;
+		this.syncFlowBadge();
+	}
+
+	private buildFlowFromPanel() {
+		const margin = Math.min(40, Math.max(5, Number(this.flowMarginInput.value) || DEFAULT_MARGIN_MM));
+		const sizePt = Math.min(36, Math.max(8, Number(this.flowSizeInput.value) || DEFAULT_SIZE_PT));
+		const defaultColor = this.flowAutoColorCheck.checked ? null : hexToRgba(this.flowColorPicker.value);
+		return markdownToFlow(this.flowTextarea.value, {
+			defaultFace: this.flowFaceSelect.value || "sans",
+			defaultSizePt: sizePt,
+			defaultColor,
+			monoFace: this.doc?.flow?.monoFace ?? "mono",
+			margins: { leftMm: margin, topMm: margin, rightMm: margin, bottomMm: margin },
+		});
+	}
+
+	private onFlowDraftChanged(): void {
+		if (!this.doc) return;
+		this.flowDraftDirty = true;
+		this.syncFlowBadge();
+		if (this.flowPreviewTimer !== null) clearTimeout(this.flowPreviewTimer);
+		this.flowPreviewTimer = window.setTimeout(() => {
+			this.flowPreviewTimer = null;
+			void this.previewFlowDraft();
+		}, 180);
+	}
+
+	private async previewFlowDraft(): Promise<void> {
+		if (!this.doc) return;
+		this.doc.flow = this.buildFlowFromPanel();
+		const seq = ++this.loadSeq;
+		await this.layoutText(seq);
+		if (seq !== this.loadSeq) return;
+		await this.renderAll(seq, false);
+	}
+
+	private applyFlowDraft(): void {
+		if (!this.doc) return;
+		if (this.flowPreviewTimer !== null) {
+			clearTimeout(this.flowPreviewTimer);
+			this.flowPreviewTimer = null;
+		}
+		const nextFlow = this.buildFlowFromPanel();
+		const nextFlowXml = serializeFlowOrNull(nextFlow);
+		const prevFlowXml = this.rawFlowXml;
+		this.doc.flow = nextFlow;
+		this.flowDraftDirty = false;
+		this.syncFlowBadge();
+		if (nextFlowXml !== prevFlowXml) {
+			const edit: XNoteEdit = {
+				type: "setFlowXml",
+				prevFlowXml,
+				nextFlowXml,
+				label: "Edit flowing text",
+			};
+			this.rawFlowXml = nextFlowXml;
+			this.options.onEdit(edit);
+			this.announce("Flowing text applied");
+		}
+		void this.previewFlowDraft();
+	}
+
+	private discardFlowDraft(): void {
+		if (!this.doc) return;
+		if (this.flowPreviewTimer !== null) {
+			clearTimeout(this.flowPreviewTimer);
+			this.flowPreviewTimer = null;
+		}
+		this.doc.flow = this.rawFlowXml ? parseFlowXml(this.rawFlowXml) : null;
+		this.syncFlowPanelFromDoc();
+		const seq = ++this.loadSeq;
+		void this.layoutText(seq).then(() => {
+			if (seq === this.loadSeq) return this.renderAll(seq, false);
+		});
+		this.announce("Draft discarded");
+	}
+
+	private insertFlowSnippet(prefix: string, suffix: string): void {
+		const ta = this.flowTextarea;
+		const start = ta.selectionStart ?? ta.value.length;
+		const end = ta.selectionEnd ?? ta.value.length;
+		const selected = ta.value.slice(start, end);
+		const replacement = `${prefix}${selected}${suffix}`;
+		ta.setRangeText(replacement, start, end, "end");
+		if (!selected && suffix) {
+			const caret = start + prefix.length;
+			ta.setSelectionRange(caret, caret);
+		}
+		ta.focus();
+		this.onFlowDraftChanged();
 	}
 
 	private addPage(): void {
@@ -2815,6 +3401,28 @@ export class XNoteViewer {
 			if (isAdd) this.activePageIndex = edit.pageIndex;
 			else this.activePageIndex = Math.min(edit.pageIndex, this.doc.manifest.pages.length - 1);
 			await this.syncPageAdditionOrDeletion(isAdd ? "add" : "delete", edit.pageIndex);
+		} else if (edit.type === "reorderPage") {
+			const from = direction === "undo" ? edit.toIndex : edit.fromIndex;
+			const to = direction === "undo" ? edit.fromIndex : edit.toIndex;
+			this.activePageIndex = to;
+			await this.syncPageReorder(from, to);
+		} else if (edit.type === "setPageStyle") {
+			this.syncPageStyleUi();
+			if (edit.target === "document") {
+				const seq = ++this.loadSeq;
+				await this.renderAll(seq, false);
+			} else if (edit.pageIndex !== undefined) {
+				await this.renderSinglePage(edit.pageIndex);
+			}
+		} else if (edit.type === "setFlowXml") {
+			const xml = direction === "undo" ? edit.prevFlowXml : edit.nextFlowXml;
+			this.rawFlowXml = xml;
+			this.doc.flow = xml ? parseFlowXml(xml) : null;
+			this.flowDraftDirty = false;
+			this.syncFlowPanelFromDoc();
+			const seq = ++this.loadSeq;
+			await this.layoutText(seq);
+			if (seq === this.loadSeq) await this.renderAll(seq, false);
 		}
 
 		this.announce(`${direction === "undo" ? "Undid" : "Redid"} action`);
@@ -2864,6 +3472,12 @@ export class XNoteViewer {
 		this.cancelActiveGesture();
 		if (this.activeTextEdit) this.cancelTextEdit();
 		this.clearSelection();
+		if (this.flowPreviewTimer !== null) {
+			clearTimeout(this.flowPreviewTimer);
+			this.flowPreviewTimer = null;
+		}
+		this.rawFlowXml = flowXml;
+		this.flowDraftDirty = false;
 		this.renderScale = Math.min(3, Math.max(1, renderScale || 1));
 		this.setHistoryState(canUndo, canRedo);
 		this.revokeAssets();
@@ -2888,6 +3502,12 @@ export class XNoteViewer {
 		this.cancelActiveGesture();
 		if (this.activeTextEdit) this.cancelTextEdit();
 		this.clearSelection();
+		if (this.flowPreviewTimer !== null) {
+			clearTimeout(this.flowPreviewTimer);
+			this.flowPreviewTimer = null;
+		}
+		this.rawFlowXml = null;
+		this.flowDraftDirty = false;
 		this.renderScale = Math.min(3, Math.max(1, renderScale || 1));
 		this.setHistoryState(false, false);
 		this.revokeAssets();
@@ -2904,6 +3524,7 @@ export class XNoteViewer {
 			return;
 		}
 		if (seq !== this.loadSeq) return;
+		this.rawFlowXml = parsed.flow ? serializeFlowOrNull(parsed.flow) : null;
 		await this.finishLoad(parsed, seq);
 	}
 
@@ -2917,6 +3538,8 @@ export class XNoteViewer {
 			this.tools.textColor = [...INK_PALETTE_DARK[1]];
 		}
 		this.syncStyleUi();
+		this.syncFlowPanelFromDoc();
+		this.syncPageStyleUi();
 
 		for (const [name, blob] of this.doc.assets) {
 			this.assetUrls.set(name, URL.createObjectURL(blob));
@@ -3215,6 +3838,10 @@ export class XNoteViewer {
 	dispose(): void {
 		this.cancelActiveGesture();
 		if (this.activeTextEdit) this.cancelTextEdit();
+		if (this.flowPreviewTimer !== null) {
+			clearTimeout(this.flowPreviewTimer);
+			this.flowPreviewTimer = null;
+		}
 		if (this.scrollRaf !== null) {
 			cancelAnimationFrame(this.scrollRaf);
 			this.scrollRaf = null;
