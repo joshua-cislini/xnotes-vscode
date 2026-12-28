@@ -1,5 +1,6 @@
 import { readXNoteArchive } from "./archive.ts";
 import { parseFlowXml } from "./flow.ts";
+import { audioMimeForPath } from "./tapeAudio.ts";
 import type { Manifest, XNoteDocument } from "./types.ts";
 
 const IMAGE_MIME: Record<string, string> = {
@@ -10,9 +11,13 @@ const IMAGE_MIME: Record<string, string> = {
 	gif: "image/gif",
 };
 
+const AUDIO_EXTS = new Set(["m4a", "mp4", "mp3", "ogg", "oga", "wav", "webm", "aac"]);
+
 function mimeFor(path: string): string {
 	const ext = path.split(".").pop()?.toLowerCase() ?? "";
-	return IMAGE_MIME[ext] ?? "application/octet-stream";
+	if (IMAGE_MIME[ext]) return IMAGE_MIME[ext];
+	if (AUDIO_EXTS.has(ext)) return audioMimeForPath(path);
+	return "application/octet-stream";
 }
 
 // Build an XNoteDocument from already-separated manifest, flowXml, and renderable asset bytes.

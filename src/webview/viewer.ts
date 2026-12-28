@@ -13,6 +13,7 @@ import { nextImageAssetName } from "../core/archive.ts";
 import {
 	applyEdit,
 	createBlankPage,
+	getIndexedBookmarks,
 	revertEdit,
 	shiftBookmarksForDelete,
 	shiftBookmarksForInsert,
@@ -31,6 +32,7 @@ import { flowToMarkdown, markdownToFlow } from "../core/flowMarkdown.ts";
 import { serializeFlowOrNull } from "../core/flowSerializer.ts";
 import {
 	findTopmostItemAt,
+	itemIntersectsPolygon,
 	itemIntersectsRect,
 	recolorItem,
 	scaleItem,
@@ -38,16 +40,50 @@ import {
 	unionBounds,
 	type Bounds,
 } from "../core/geometry.ts";
-import { eraseStrokeByCircle, findHitStrokeIndices } from "../core/hitTest.ts";
-import type { ImageItem, Item, Manifest, PageStyle, Rgba, ShapeItem, StrokeItem, TextAlign, TextItem } from "../core/manifestTypes.ts";
+import { eraseStrokeByCircle, findHitErasableIndices } from "../core/hitTest.ts";
+import type {
+	AudioItem,
+	ImageItem,
+	Item,
+	Manifest,
+	PageStyle,
+	Point,
+	Rgba,
+	ShapeItem,
+	StrokeItem,
+	TapeItem,
+	TapeMode,
+	TapePattern,
+	TextAlign,
+	TextItem,
+} from "../core/manifestTypes.ts";
 import { MathSetter } from "../core/math.ts";
 import { parseXNote, parseXNoteFromParts } from "../core/parser.ts";
-import { clearImageCache, renderPage, renderShape, renderStroke, type PdfSource } from "../core/renderer.ts";
+import {
+	clearImageCache,
+	renderAudio,
+	renderPage,
+	renderShape,
+	renderStroke,
+	renderTape,
+	type PageRenderState,
+	type PdfSource,
+} from "../core/renderer.ts";
+import {
+	audioHitRegion,
+	TAPE_DASH_GAP,
+	TAPE_DASH_ON,
+	TAPE_EDGE_REACH,
+	TAPE_MIN_DRAG,
+	tapeDistance,
+	tapeIntersectsCircle,
+} from "../core/tapeAudio.ts";
 import { TextMeasurer } from "../core/text.ts";
 import {
 	createDefaultToolState,
 	createShapeItem,
 	createStrokeItem,
+	createTapeItem,
 	createTextItem,
 	INK_PALETTE_DARK,
 	INK_PALETTE_LIGHT,
@@ -55,10 +91,12 @@ import {
 	type EraseMode,
 	type FontFaceOption,
 	type PenTip,
+	type SelectMode,
 	type ShapeKindOption,
 	type ToolState,
 } from "../core/tools.ts";
 import type { XNoteDocument } from "../core/types.ts";
+import { AudioPlayerController } from "./audioPlayer.ts";
 
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 5;
@@ -116,8 +154,22 @@ interface ActiveStrokeGesture {
 	samples: number[][];
 	lastX: number;
 	lastY: number;
+	startTimeMs: number;
 	rafId: number | null;
 	strokeTemplate: StrokeItem;
+}
+
+interface ActiveTapeGesture {
+	mode: "tape";
+	pointerId: number;
+	pageIndex: number;
+	startX: number;
+	startY: number;
+	curX: number;
+	curY: number;
+	path: Point[];
+	shift: boolean;
+	rafId: number | null;
 }
 
 interface ActiveEraseGesture {
@@ -163,6 +215,15 @@ interface ActiveMarqueeGesture {
 	el: HTMLElement;
 }
 
+interface ActiveLassoGesture {
+	mode: "lasso";
+	pointerId: number;
+	pageIndex: number;
+	points: Point[];
+	additive: boolean;
+	rafId: number | null;
+}
+
 interface ActiveTransformGesture {
 	mode: "move" | "resize";
 	pointerId: number;
@@ -184,14 +245,17 @@ interface ActivePanGesture {
 	startY: number;
 	startScrollLeft: number;
 	startScrollTop: number;
+	moved?: boolean;
 }
 
 type ActiveGesture =
 	| ActiveStrokeGesture
+	| ActiveTapeGesture
 	| ActiveEraseGesture
 	| ActiveAreaEraseGesture
 	| ActiveShapeGesture
 	| ActiveMarqueeGesture
+	| ActiveLassoGesture
 	| ActiveTransformGesture
 	| ActivePanGesture;
 
@@ -201,6 +265,7 @@ export interface XNoteViewerOptions {
 	onUndo: () => void;
 	onRedo: () => void;
 	onReload: () => void;
+	onRequestAsset: (asset: string) => void;
 	onNotify: (level: "warning" | "error", message: string) => void;
 }
 
@@ -268,6 +333,8 @@ const ICONS = {
 	eraser: () => makeIcon("m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21M22 21H7M5 11l9 9"),
 	shape: () => makeIcon("M3 3h8v8H3zM16 3l5 8H11zM14 17a4 4 0 1 0 8 0 4 4 0 1 0-8 0"),
 	text: () => makeIcon("M4 7V4h16v3M9 20h6M12 4v16"),
+	tape: () => makeIcon("M3 10l12-4 6 8-12 4zM9 12l2-0.7M13 10.6l2-0.7"),
+	bookmark: () => makeIcon("M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"),
 	image: () => makeIcon("M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21"),
 	undo: () => makeIcon("M3 7v6h6M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"),
 	redo: () => makeIcon("M21 7v6h-6M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"),
@@ -316,6 +383,7 @@ export class XNoteViewer {
 	private readonly eraserCursor: HTMLElement;
 	private readonly fileInput: HTMLInputElement;
 	private readonly resizeObserver: ResizeObserver;
+	private readonly audioPlayer: AudioPlayerController;
 
 	// Toolbar controls
 	private readonly toolButtons = new Map<EditorTool, HTMLButtonElement>();
@@ -329,6 +397,11 @@ export class XNoteViewer {
 	private readonly deletePageBtn: HTMLButtonElement;
 	private readonly pageTriggerBtn: HTMLButtonElement;
 	private readonly pagePopover: HTMLElement;
+	private readonly bookmarksTriggerBtn: HTMLButtonElement;
+	private readonly bookmarksBadgeEl: HTMLElement;
+	private readonly bookmarksPopover: HTMLElement;
+	private readonly bookmarkInput: HTMLInputElement;
+	private readonly bookmarkListEl: HTMLElement;
 	private readonly dupPageBtn: HTMLButtonElement;
 	private readonly movePageUpBtn: HTMLButtonElement;
 	private readonly movePageDownBtn: HTMLButtonElement;
@@ -353,8 +426,13 @@ export class XNoteViewer {
 	private readonly flowTextarea: HTMLTextAreaElement;
 
 	// Style popover elements
+	private readonly selectModeSection: HTMLElement;
+	private readonly selectModeButtons = new Map<SelectMode, HTMLButtonElement>();
 	private readonly tipGroup: HTMLElement;
 	private readonly tipButtons = new Map<PenTip, HTMLButtonElement>();
+	private readonly speedRow: HTMLElement;
+	private readonly speedStrengthInput: HTMLInputElement;
+	private readonly speedStrengthLabel: HTMLElement;
 	private readonly neonRow: HTMLElement;
 	private readonly neonCheckbox: HTMLInputElement;
 	private readonly highlighterSection: HTMLElement;
@@ -377,6 +455,9 @@ export class XNoteViewer {
 	private readonly textUnderlineBtn: HTMLButtonElement;
 	private readonly textStrikeBtn: HTMLButtonElement;
 	private readonly textAlignButtons = new Map<TextAlign, HTMLButtonElement>();
+	private readonly tapeSection: HTMLElement;
+	private readonly tapeModeButtons = new Map<TapeMode, HTMLButtonElement>();
+	private readonly tapePatternButtons = new Map<TapePattern, HTMLButtonElement>();
 	private readonly colorSection: HTMLElement;
 	private readonly paletteGrid: HTMLElement;
 	private readonly paletteToggleBtn: HTMLButtonElement;
@@ -392,6 +473,7 @@ export class XNoteViewer {
 	private flowPreviewTimer: number | null = null;
 	private flowPanelOpen = false;
 	private assetUrls = new Map<string, string>();
+	private readonly peeledTapes = new Set<TapeItem>();
 	private pdf: PdfDocument | null = null;
 	private workerBlobUrl: string | null = null;
 	private workerConfigured = false;
@@ -482,6 +564,7 @@ export class XNoteViewer {
 			{ id: "eraser", title: "Eraser (E / 5)", icon: ICONS.eraser },
 			{ id: "shape", title: "Shape (S / 6)", icon: ICONS.shape },
 			{ id: "text", title: "Text / LaTeX (T / 7)", icon: ICONS.text },
+			{ id: "tape", title: "Study Tape (K / 8)", icon: ICONS.tape },
 		];
 		for (const def of toolDefs) {
 			const b = mkBtn(toolsGroup, def.icon(), def.title, () => this.setTool(def.id), "xnote-icon-btn");
@@ -527,6 +610,33 @@ export class XNoteViewer {
 		popover.className = "xnote-popover";
 		this.stylePopover = popover;
 
+		// Selection mode section (Marquee / Lasso)
+		this.selectModeSection = document.createElement("div");
+		this.selectModeSection.className = "xnote-pop-section";
+		const selModeLbl = document.createElement("div");
+		selModeLbl.className = "xnote-pop-label";
+		selModeLbl.textContent = "Selection Mode";
+		const selModeRow = document.createElement("div");
+		selModeRow.className = "xnote-seg-row";
+		for (const sm of [
+			{ id: "marquee" as SelectMode, text: "Marquee Box" },
+			{ id: "lasso" as SelectMode, text: "Lasso (L)" },
+		]) {
+			const sb = document.createElement("button");
+			sb.type = "button";
+			sb.className = "xnote-btn xnote-tip-btn";
+			sb.textContent = sm.text;
+			sb.setAttribute("aria-pressed", String(this.tools.selectMode === sm.id));
+			sb.addEventListener("click", () => {
+				this.tools.selectMode = sm.id;
+				this.syncStyleUi();
+			});
+			selModeRow.appendChild(sb);
+			this.selectModeButtons.set(sm.id, sb);
+		}
+		this.selectModeSection.append(selModeLbl, selModeRow);
+		popover.appendChild(this.selectModeSection);
+
 		// Pen tip section
 		this.tipGroup = document.createElement("div");
 		this.tipGroup.className = "xnote-pop-section";
@@ -535,12 +645,13 @@ export class XNoteViewer {
 		tipLabel.textContent = "Pen Tip";
 		this.tipGroup.appendChild(tipLabel);
 		const tipRow = document.createElement("div");
-		tipRow.className = "xnote-tip-row";
+		tipRow.className = "xnote-tip-row xnote-tip-row-5";
 		for (const tip of [
-			{ id: "pen" as PenTip, text: "Ballpoint" },
+			{ id: "pen" as PenTip, text: "Ball" },
 			{ id: "calligraphy" as PenTip, text: "Callig." },
 			{ id: "taper" as PenTip, text: "Taper" },
-			{ id: "dashed" as PenTip, text: "Dashed" },
+			{ id: "dashed" as PenTip, text: "Dash" },
+			{ id: "speed" as PenTip, text: "Speed" },
 		]) {
 			const tb = document.createElement("button");
 			tb.type = "button";
@@ -557,6 +668,30 @@ export class XNoteViewer {
 		}
 		this.tipGroup.appendChild(tipRow);
 		popover.appendChild(this.tipGroup);
+
+		// Speed pen sensitivity slider
+		this.speedRow = document.createElement("div");
+		this.speedRow.className = "xnote-pop-section";
+		const speedHeader = document.createElement("div");
+		speedHeader.className = "xnote-pop-header";
+		const speedTitle = document.createElement("span");
+		speedTitle.className = "xnote-pop-label";
+		speedTitle.textContent = "Speed sensitivity";
+		this.speedStrengthLabel = document.createElement("span");
+		this.speedStrengthLabel.className = "xnote-pop-value";
+		speedHeader.append(speedTitle, this.speedStrengthLabel);
+		this.speedStrengthInput = document.createElement("input");
+		this.speedStrengthInput.type = "range";
+		this.speedStrengthInput.min = "20";
+		this.speedStrengthInput.max = "100";
+		this.speedStrengthInput.step = "5";
+		this.speedStrengthInput.setAttribute("aria-label", "Speed pen sensitivity");
+		this.speedStrengthInput.addEventListener("input", () => {
+			this.tools.speedStrength = Number(this.speedStrengthInput.value) / 100;
+			this.syncStyleUi();
+		});
+		this.speedRow.append(speedHeader, this.speedStrengthInput);
+		popover.appendChild(this.speedRow);
 
 		// Neon toggle (Pen)
 		this.neonRow = document.createElement("label");
@@ -792,6 +927,57 @@ export class XNoteViewer {
 		this.textSection.append(txModeRow, txFontRow, txFmtRow);
 		popover.appendChild(this.textSection);
 
+		// Study Tape section
+		this.tapeSection = document.createElement("div");
+		this.tapeSection.className = "xnote-pop-section";
+		const tapeModeLbl = document.createElement("div");
+		tapeModeLbl.className = "xnote-pop-label";
+		tapeModeLbl.textContent = "Tape Shape";
+		const tapeModeRow = document.createElement("div");
+		tapeModeRow.className = "xnote-seg-row";
+		for (const tm of [
+			{ id: "straight" as TapeMode, text: "Straight" },
+			{ id: "rectangle" as TapeMode, text: "Box" },
+			{ id: "freehand" as TapeMode, text: "Freehand" },
+		]) {
+			const tb = document.createElement("button");
+			tb.type = "button";
+			tb.className = "xnote-btn xnote-tip-btn";
+			tb.textContent = tm.text;
+			tb.setAttribute("aria-pressed", String(this.tools.tapeMode === tm.id));
+			tb.addEventListener("click", () => {
+				this.tools.tapeMode = tm.id;
+				this.syncStyleUi();
+			});
+			tapeModeRow.appendChild(tb);
+			this.tapeModeButtons.set(tm.id, tb);
+		}
+		const tapePatLbl = document.createElement("div");
+		tapePatLbl.className = "xnote-pop-label";
+		tapePatLbl.textContent = "Pattern";
+		const tapePatRow = document.createElement("div");
+		tapePatRow.className = "xnote-tip-row";
+		for (const tp of [
+			{ id: "solid" as TapePattern, text: "Solid" },
+			{ id: "stripes" as TapePattern, text: "Stripes" },
+			{ id: "dots" as TapePattern, text: "Dots" },
+			{ id: "grid" as TapePattern, text: "Grid" },
+		]) {
+			const pb = document.createElement("button");
+			pb.type = "button";
+			pb.className = "xnote-btn xnote-tip-btn";
+			pb.textContent = tp.text;
+			pb.setAttribute("aria-pressed", String(this.tools.tapePattern === tp.id));
+			pb.addEventListener("click", () => {
+				this.tools.tapePattern = tp.id;
+				this.syncStyleUi();
+			});
+			tapePatRow.appendChild(pb);
+			this.tapePatternButtons.set(tp.id, pb);
+		}
+		this.tapeSection.append(tapeModeLbl, tapeModeRow, tapePatLbl, tapePatRow);
+		popover.appendChild(this.tapeSection);
+
 		// Color palette section
 		this.colorSection = document.createElement("div");
 		this.colorSection.className = "xnote-pop-section";
@@ -855,6 +1041,9 @@ export class XNoteViewer {
 				case "text":
 					this.tools.textSizePt = v;
 					break;
+				case "tape":
+					this.tools.tapeWidth = v;
+					break;
 				default:
 					this.tools.penWidth = v;
 					break;
@@ -900,10 +1089,66 @@ export class XNoteViewer {
 
 		addSep();
 
-		// Flow Text panel toggle
-		const flowGroup = addGroup("Flowing Text");
+		// Bookmarks popover trigger + Flow Text panel toggle
+		const flowGroup = addGroup("Bookmarks and Flowing Text");
+		this.bookmarksTriggerBtn = document.createElement("button");
+		this.bookmarksTriggerBtn.type = "button";
+		this.bookmarksTriggerBtn.className = "xnote-btn xnote-style-btn";
+		this.bookmarksTriggerBtn.title = "Bookmarks (B)";
+		this.bookmarksTriggerBtn.setAttribute("aria-label", "Bookmarks (B)");
+		this.bookmarksTriggerBtn.setAttribute("popovertarget", "xnote-bookmarks-popover");
+		this.bookmarksTriggerBtn.setAttribute("aria-expanded", "false");
+		this.bookmarksTriggerBtn.appendChild(ICONS.bookmark());
+		this.bookmarksBadgeEl = document.createElement("span");
+		this.bookmarksBadgeEl.className = "xnote-bookmark-badge";
+		this.bookmarksBadgeEl.textContent = "0";
+		this.bookmarksTriggerBtn.appendChild(this.bookmarksBadgeEl);
+		flowGroup.appendChild(this.bookmarksTriggerBtn);
+
 		this.flowToggleBtn = mkBtn(flowGroup, ICONS.flow(), "Toggle Flowing Text editor (F)", () => this.toggleFlowPanel(), "xnote-icon-btn");
 		this.flowToggleBtn.setAttribute("aria-pressed", "false");
+
+		const bookmarksPopover = document.createElement("div");
+		bookmarksPopover.id = "xnote-bookmarks-popover";
+		bookmarksPopover.setAttribute("popover", "auto");
+		bookmarksPopover.className = "xnote-popover xnote-bookmarks-popover";
+		this.bookmarksPopover = bookmarksPopover;
+
+		const bmSec = document.createElement("div");
+		bmSec.className = "xnote-pop-section";
+		const bmTitle = document.createElement("div");
+		bmTitle.className = "xnote-pop-label";
+		bmTitle.textContent = "Bookmarks";
+		const bmAddRow = document.createElement("div");
+		bmAddRow.className = "xnote-bookmark-add-row";
+		this.bookmarkInput = document.createElement("input");
+		this.bookmarkInput.type = "text";
+		this.bookmarkInput.className = "xnote-bookmark-input";
+		this.bookmarkInput.placeholder = "Label for current page";
+		this.bookmarkInput.setAttribute("aria-label", "New bookmark label");
+		this.bookmarkInput.addEventListener("keydown", (e) => {
+			if (e.key === "Enter") {
+				e.preventDefault();
+				this.addBookmarkForCurrentPage();
+			}
+		});
+		mkBtn(bmAddRow, "Add", "Add bookmark for current page", () => this.addBookmarkForCurrentPage(), "xnote-mini-btn");
+		bmAddRow.prepend(this.bookmarkInput);
+		this.bookmarkListEl = document.createElement("div");
+		this.bookmarkListEl.className = "xnote-bookmark-list";
+		bmSec.append(bmTitle, bmAddRow, this.bookmarkListEl);
+		bookmarksPopover.appendChild(bmSec);
+
+		bookmarksPopover.addEventListener("toggle", (e) => {
+			const open = (e as ToggleEvent).newState === "open";
+			this.bookmarksTriggerBtn.setAttribute("aria-expanded", String(open));
+			if (open) {
+				this.syncBookmarksUi();
+				if (!CSS.supports("position-area", "block-end")) {
+					this.positionPopoverFallback(this.bookmarksTriggerBtn, this.bookmarksPopover);
+				}
+			}
+		});
 
 		// Page & Paper popover
 		const pagePopover = document.createElement("div");
@@ -1210,11 +1455,23 @@ export class XNoteViewer {
 		this.eraserCursor.className = "xnote-eraser-cursor";
 		this.eraserCursor.hidden = true;
 
+		this.audioPlayer = new AudioPlayerController({
+			onRequestAsset: (asset) => this.options.onRequestAsset(asset),
+			onChange: (pageIndex) => {
+				void this.renderSinglePage(pageIndex);
+			},
+			onError: (msg) => {
+				this.options.onNotify("warning", msg);
+			},
+		});
+
 		container.appendChild(bar);
 		container.appendChild(popover);
 		container.appendChild(pagePopover);
+		container.appendChild(bookmarksPopover);
 		container.appendChild(this.fileInput);
 		container.appendChild(workspace);
+		container.appendChild(this.audioPlayer.el);
 		container.appendChild(this.eraserCursor);
 		container.appendChild(this.statusEl);
 		this.root.replaceChildren(container);
@@ -1222,6 +1479,7 @@ export class XNoteViewer {
 		this.installFocusgroupFallback();
 		this.syncStyleUi();
 		this.syncFlowBadge();
+		this.syncBookmarksUi();
 
 		window.addEventListener("resize", () => {
 			if (this.fit) this.applyZoom();
@@ -1314,6 +1572,7 @@ export class XNoteViewer {
 		this.pagesEl.classList.toggle("tool-draw", effective === "pen" || effective === "highlighter" || effective === "shape");
 		this.pagesEl.classList.toggle("tool-eraser", effective === "eraser");
 		this.pagesEl.classList.toggle("tool-text", effective === "text");
+		this.pagesEl.classList.toggle("tool-tape", effective === "tape");
 		if (effective !== "eraser") {
 			this.eraserCursor.hidden = true;
 		} else if (this.lastPointerPos) {
@@ -1329,6 +1588,8 @@ export class XNoteViewer {
 				return this.tools.shapeColor;
 			case "text":
 				return this.tools.textColor;
+			case "tape":
+				return this.tools.tapeColor;
 			default:
 				return this.tools.penColor;
 		}
@@ -1350,6 +1611,9 @@ export class XNoteViewer {
 				break;
 			case "text":
 				this.tools.textColor = color;
+				break;
+			case "tape":
+				this.tools.tapeColor = color;
 				break;
 			default:
 				this.tools.penColor = color;
@@ -1409,21 +1673,30 @@ export class XNoteViewer {
 		const isEr = t === "eraser";
 		const isSh = t === "shape";
 		const isTx = t === "text";
+		const isTape = t === "tape";
 		const isSel = t === "select";
 		const showPen = t === "pen" || t === "hand";
 
+		this.selectModeSection.hidden = !isSel;
 		this.tipGroup.hidden = !showPen;
+		this.speedRow.hidden = !(showPen && this.tools.penTip === "speed");
 		this.neonRow.hidden = !showPen;
 		this.highlighterSection.hidden = !isHl;
 		this.eraseModeSection.hidden = !isEr;
 		this.shapeSection.hidden = !isSh;
 		this.textSection.hidden = !isTx;
+		this.tapeSection.hidden = !isTape;
 		this.colorSection.hidden = isEr;
 		this.sizeSection.hidden = isSel;
 
+		for (const [sm, btn] of this.selectModeButtons) {
+			btn.setAttribute("aria-pressed", String(this.tools.selectMode === sm));
+		}
 		for (const [tip, btn] of this.tipButtons) {
 			btn.setAttribute("aria-pressed", String(this.tools.penTip === tip));
 		}
+		this.speedStrengthInput.value = String(Math.round(this.tools.speedStrength * 100));
+		this.speedStrengthLabel.textContent = `${Math.round(this.tools.speedStrength * 100)}%`;
 		this.neonCheckbox.checked = this.tools.penNeon;
 		this.hlAlphaInput.value = String(Math.round(this.tools.highlighterAlpha * 100));
 		this.hlAlphaLabel.textContent = `${Math.round(this.tools.highlighterAlpha * 100)}%`;
@@ -1448,6 +1721,12 @@ export class XNoteViewer {
 		this.textStrikeBtn.setAttribute("aria-pressed", String(this.tools.textStrike));
 		for (const [al, btn] of this.textAlignButtons) {
 			btn.setAttribute("aria-pressed", String(this.tools.textAlign === al));
+		}
+		for (const [tm, btn] of this.tapeModeButtons) {
+			btn.setAttribute("aria-pressed", String(this.tools.tapeMode === tm));
+		}
+		for (const [tp, btn] of this.tapePatternButtons) {
+			btn.setAttribute("aria-pressed", String(this.tools.tapePattern === tp));
 		}
 
 		this.styleSwatchDot.classList.remove("is-eraser");
@@ -1491,9 +1770,19 @@ export class XNoteViewer {
 			this.sizeInput.value = String(this.tools.textSizePt);
 			this.sizeValueLabel.textContent = `${this.tools.textSizePt}pt`;
 			this.colorPicker.value = rgbaToHex(this.tools.textColor);
+		} else if (isTape) {
+			this.styleSwatchDot.style.backgroundColor = rgbaToCss(this.tools.tapeColor);
+			this.styleSizeLabel.textContent = `${Math.round(this.tools.tapeWidth)}px`;
+			this.sizeLabelTitle.textContent = "Tape width";
+			this.sizeInput.min = "8";
+			this.sizeInput.max = "120";
+			this.sizeInput.step = "2";
+			this.sizeInput.value = String(this.tools.tapeWidth);
+			this.sizeValueLabel.textContent = `${Math.round(this.tools.tapeWidth)}px`;
+			this.colorPicker.value = rgbaToHex(this.tools.tapeColor);
 		} else if (isSel) {
 			this.styleSwatchDot.style.backgroundColor = rgbaToCss(this.tools.penColor);
-			this.styleSizeLabel.textContent = "Color";
+			this.styleSizeLabel.textContent = this.tools.selectMode === "lasso" ? "Lasso" : "Box";
 			this.colorPicker.value = rgbaToHex(this.tools.penColor);
 		} else {
 			this.styleSwatchDot.style.backgroundColor = rgbaToCss(this.tools.penColor);
@@ -2207,11 +2496,24 @@ export class XNoteViewer {
 			const page = this.doc.manifest.pages[pageIndex];
 			if (!ref || !page) return;
 			const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
-			const idx = findTopmostItemAt(page.items, x, y, 8);
+			const idx = findTopmostItemAt(page.items, x, y, 8, this.peeledTapes);
 			const hit = idx >= 0 ? page.items[idx] : null;
 			if (hit && hit.kind === "text" && !hit.locked) {
 				e.preventDefault();
 				this.openTextEditor(pageIndex, hit.pos, idx, hit);
+				return;
+			}
+			if (this.tools.activeTool === "select") {
+				if (hit && hit.kind === "audio") {
+					e.preventDefault();
+					void this.audioPlayer.toggle(pageIndex, hit);
+					return;
+				}
+				const tapeHit = this.findTopmostTapeAt(page.items, x, y, TAPE_EDGE_REACH);
+				if (tapeHit) {
+					e.preventDefault();
+					this.toggleTapePeel(pageIndex, tapeHit);
+				}
 			}
 		});
 
@@ -2233,6 +2535,7 @@ export class XNoteViewer {
 					startY: e.clientY,
 					startScrollLeft: this.pagesEl.scrollLeft,
 					startScrollTop: this.pagesEl.scrollTop,
+					moved: false,
 				};
 				this.pagesEl.classList.add("is-panning");
 				this.pagesEl.setPointerCapture?.(e.pointerId);
@@ -2338,7 +2641,7 @@ export class XNoteViewer {
 
 			if (effectiveTool === "select") {
 				e.preventDefault();
-				const hitIdx = findTopmostItemAt(page.items, x, y, 8);
+				const hitIdx = findTopmostItemAt(page.items, x, y, 8, this.peeledTapes);
 				if (hitIdx >= 0) {
 					if (e.shiftKey && this.selection && this.selection.pageIndex === pageIndex) {
 						const nextSet = new Set(this.selection.indices);
@@ -2373,12 +2676,28 @@ export class XNoteViewer {
 					}
 					return;
 				}
-				// Start marquee selection
+				// Start lasso or marquee selection
 				if (!e.shiftKey) this.clearSelection();
+				this.pagesEl.setPointerCapture?.(e.pointerId);
+				if (this.tools.selectMode === "lasso") {
+					ref.wetCanvas.width = ref.canvas.width;
+					ref.wetCanvas.height = ref.canvas.height;
+					ref.wetCanvas.style.mixBlendMode = "";
+					const lassoGesture: ActiveLassoGesture = {
+						mode: "lasso",
+						pointerId: e.pointerId,
+						pageIndex,
+						points: [[x, y]],
+						additive: e.shiftKey,
+						rafId: null,
+					};
+					this.activeGesture = lassoGesture;
+					this.scheduleLassoRender(lassoGesture);
+					return;
+				}
 				const mq = document.createElement("div");
 				mq.className = "xnote-marquee";
 				ref.wrap.appendChild(mq);
-				this.pagesEl.setPointerCapture?.(e.pointerId);
 				this.activeGesture = {
 					mode: "marquee",
 					pointerId: e.pointerId,
@@ -2425,6 +2744,27 @@ export class XNoteViewer {
 				return;
 			}
 
+			if (effectiveTool === "tape") {
+				ref.wetCanvas.width = ref.canvas.width;
+				ref.wetCanvas.height = ref.canvas.height;
+				ref.wetCanvas.style.mixBlendMode = "";
+				const gesture: ActiveTapeGesture = {
+					mode: "tape",
+					pointerId: e.pointerId,
+					pageIndex,
+					startX: x,
+					startY: y,
+					curX: x,
+					curY: y,
+					path: [[x, y]],
+					shift: e.shiftKey,
+					rafId: null,
+				};
+				this.activeGesture = gesture;
+				this.scheduleTapeRender(gesture);
+				return;
+			}
+
 			if (effectiveTool === "shape") {
 				ref.wetCanvas.width = ref.canvas.width;
 				ref.wetCanvas.height = ref.canvas.height;
@@ -2449,6 +2789,7 @@ export class XNoteViewer {
 				const p = e.pointerType === "pen" && e.pressure > 0 ? e.pressure : 1.0;
 				const strokeTemplate = createStrokeItem(this.tools, [], {
 					zoom: this.zoom,
+					speedScale: this.zoom,
 					isStylus: e.pointerType === "pen",
 					roundSamples: false,
 				});
@@ -2460,14 +2801,16 @@ export class XNoteViewer {
 							? "screen"
 							: "multiply"
 						: "";
+				const firstSample = strokeTemplate.tool === "speed" ? [x, y, p, 0] : [x, y, p];
 				const gesture: ActiveStrokeGesture = {
 					mode: "draw",
 					pointerId: e.pointerId,
 					pointerType: e.pointerType,
 					pageIndex,
-					samples: [[x, y, p]],
+					samples: [firstSample],
 					lastX: x,
 					lastY: y,
+					startTimeMs: e.timeStamp,
 					rafId: null,
 					strokeTemplate,
 				};
@@ -2487,6 +2830,9 @@ export class XNoteViewer {
 			if (g.pointerId !== e.pointerId) return;
 
 			if (g.mode === "pan") {
+				if (!g.moved && Math.hypot(e.clientX - g.startX, e.clientY - g.startY) >= 5) {
+					g.moved = true;
+				}
 				this.pagesEl.scrollLeft = g.startScrollLeft - (e.clientX - g.startX);
 				this.pagesEl.scrollTop = g.startScrollTop - (e.clientY - g.startY);
 				return;
@@ -2517,12 +2863,37 @@ export class XNoteViewer {
 				return;
 			}
 
+			if (g.mode === "tape") {
+				const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+				g.curX = x;
+				g.curY = y;
+				g.shift = e.shiftKey;
+				const last = g.path[g.path.length - 1];
+				if (!last || Math.hypot(x - last[0], y - last[1]) >= 2) {
+					g.path.push([x, y]);
+				}
+				this.scheduleTapeRender(g);
+				return;
+			}
+
 			if (g.mode === "shape") {
 				const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
 				g.curX = x;
 				g.curY = y;
 				g.shift = e.shiftKey;
 				this.scheduleShapeRender(g);
+				return;
+			}
+
+			if (g.mode === "lasso") {
+				for (const ev of batch) {
+					const [x, y] = this.pointerToPage(ref.canvas, ev.clientX, ev.clientY);
+					const last = g.points[g.points.length - 1];
+					if (!last || Math.hypot(x - last[0], y - last[1]) >= 3) {
+						g.points.push([x, y]);
+					}
+				}
+				this.scheduleLassoRender(g);
 				return;
 			}
 
@@ -2602,11 +2973,16 @@ export class XNoteViewer {
 			}
 
 			if (g.mode === "draw") {
+				const isSpeed = g.strokeTemplate.tool === "speed";
 				for (const ev of batch) {
 					const [x, y] = this.pointerToPage(ref.canvas, ev.clientX, ev.clientY);
 					if (Math.hypot(x - g.lastX, y - g.lastY) < MIN_SAMPLE_DIST_PX) continue;
 					const p = ev.pointerType === "pen" && ev.pressure > 0 ? ev.pressure : 1.0;
-					g.samples.push([x, y, p]);
+					if (isSpeed) {
+						g.samples.push([x, y, p, Math.max(0, Math.round(ev.timeStamp - g.startTimeMs))]);
+					} else {
+						g.samples.push([x, y, p]);
+					}
 					g.lastX = x;
 					g.lastY = y;
 				}
@@ -2624,6 +3000,33 @@ export class XNoteViewer {
 
 			if (g.mode === "pan") {
 				this.pagesEl.classList.remove("is-panning");
+				if (!cancelled && !g.moved && !this.spacePanning && e.button === 0 && this.tools.activeTool === "hand" && this.doc) {
+					const target = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+					const pageWrap = target?.closest<HTMLElement>(".xnote-page");
+					if (pageWrap) {
+						const pageIndex = Number(pageWrap.dataset.pageIndex);
+						const ref = this.pageRefs[pageIndex];
+						const page = this.doc.manifest.pages[pageIndex];
+						if (ref && page) {
+							const [x, y] = this.pointerToPage(ref.canvas, e.clientX, e.clientY);
+							for (let i = page.items.length - 1; i >= 0; i--) {
+								const it = page.items[i];
+								if (it.kind === "audio") {
+									const region = audioHitRegion(it, x, y);
+									if (region) {
+										if (region.region === "disc") void this.audioPlayer.toggle(pageIndex, it);
+										else void this.audioPlayer.seek(pageIndex, it, region.seekMs);
+										return;
+									}
+								}
+							}
+							const tapeHit = this.findTopmostTapeAt(page.items, x, y, TAPE_EDGE_REACH);
+							if (tapeHit) {
+								this.toggleTapePeel(pageIndex, tapeHit);
+							}
+						}
+					}
+				}
 				return;
 			}
 
@@ -2640,7 +3043,7 @@ export class XNoteViewer {
 						applyEdit(this.doc.manifest, edit);
 						void this.renderSinglePage(g.pageIndex);
 						this.options.onEdit(edit);
-						this.announce(`Erased ${removed.length} stroke${removed.length === 1 ? "" : "s"}`);
+						this.announce(`Erased ${removed.length} item${removed.length === 1 ? "" : "s"}`);
 					}
 				} else if (cancelled && g.erased.size > 0) {
 					void this.renderSinglePage(g.pageIndex);
@@ -2670,6 +3073,40 @@ export class XNoteViewer {
 				return;
 			}
 
+			if (g.mode === "tape") {
+				if (g.rafId !== null) cancelAnimationFrame(g.rafId);
+				const ref = this.pageRefs[g.pageIndex];
+				if (ref) {
+					ref.wetCanvas.width = 0;
+					ref.wetCanvas.height = 0;
+				}
+				if (cancelled || !this.doc) return;
+				const page = this.doc.manifest.pages[g.pageIndex];
+				if (!page) return;
+				let maxDist = Math.hypot(g.curX - g.startX, g.curY - g.startY);
+				for (const p of g.path) {
+					const d = Math.hypot(p[0] - g.startX, p[1] - g.startY);
+					if (d > maxDist) maxDist = d;
+				}
+				if (maxDist < TAPE_MIN_DRAG) {
+					const tapeHit = this.findTopmostTapeAt(page.items, g.startX, g.startY, TAPE_EDGE_REACH);
+					if (tapeHit) this.toggleTapePeel(g.pageIndex, tapeHit);
+					return;
+				}
+				const tapeItem = createTapeItem(this.tools, [g.startX, g.startY], [g.curX, g.curY], g.path, g.shift);
+				const edit: XNoteEdit = {
+					type: "addItems",
+					pageIndex: g.pageIndex,
+					items: [{ index: page.items.length, item: tapeItem }],
+					label: "Add tape",
+				};
+				applyEdit(this.doc.manifest, edit);
+				void this.renderSinglePage(g.pageIndex);
+				this.options.onEdit(edit);
+				this.announce("Tape added");
+				return;
+			}
+
 			if (g.mode === "shape") {
 				if (g.rafId !== null) cancelAnimationFrame(g.rafId);
 				const ref = this.pageRefs[g.pageIndex];
@@ -2692,6 +3129,27 @@ export class XNoteViewer {
 				this.appendShapeToPage(g.pageIndex, shapeItem);
 				this.options.onEdit(edit);
 				this.announce("Shape added");
+				return;
+			}
+
+			if (g.mode === "lasso") {
+				if (g.rafId !== null) cancelAnimationFrame(g.rafId);
+				const ref = this.pageRefs[g.pageIndex];
+				if (ref) {
+					ref.wetCanvas.width = 0;
+					ref.wetCanvas.height = 0;
+				}
+				if (cancelled || !this.doc || g.points.length < 3) return;
+				const page = this.doc.manifest.pages[g.pageIndex];
+				if (!page) return;
+				const nextIndices =
+					g.additive && this.selection?.pageIndex === g.pageIndex
+						? new Set(this.selection.indices)
+						: new Set<number>();
+				for (let i = 0; i < page.items.length; i++) {
+					if (itemIntersectsPolygon(page.items[i], g.points)) nextIndices.add(i);
+				}
+				this.setSelection(g.pageIndex, nextIndices);
 				return;
 			}
 
@@ -2765,13 +3223,26 @@ export class XNoteViewer {
 				if (cancelled || !this.doc) return;
 				const page = this.doc.manifest.pages[g.pageIndex];
 				if (!page || g.samples.length === 0) return;
-				const finalized = createStrokeItem(this.tools, g.samples, {
-					zoom: this.zoom,
-					isStylus: g.pointerType === "pen",
-					roundSamples: true,
-				});
+				const isSpeed = g.strokeTemplate.tool === "speed";
+				const prevTip = this.tools.penTip;
+				const prevTool = this.tools.activeTool;
+				const finalized = createStrokeItem(
+					isSpeed ? { ...this.tools, activeTool: "pen", penTip: "speed" } : this.tools,
+					g.samples,
+					{
+						zoom: this.zoom,
+						speedScale: g.strokeTemplate.speed_scale ?? this.zoom,
+						isStylus: g.pointerType === "pen",
+						roundSamples: true,
+					},
+				);
+				void prevTip;
+				void prevTool;
 				finalized.config = structuredClone(g.strokeTemplate.config);
 				finalized.tool = g.strokeTemplate.tool;
+				if (g.strokeTemplate.speed_scale !== undefined) {
+					finalized.speed_scale = g.strokeTemplate.speed_scale;
+				}
 				if (g.strokeTemplate.smooth_scale !== undefined) {
 					finalized.smooth_scale = g.strokeTemplate.smooth_scale;
 				} else {
@@ -2802,7 +3273,14 @@ export class XNoteViewer {
 		this.activeGesture = null;
 		if (g.mode === "pan") {
 			this.pagesEl.classList.remove("is-panning");
-		} else if (g.mode === "draw" || g.mode === "shape" || g.mode === "move" || g.mode === "resize") {
+		} else if (
+			g.mode === "draw" ||
+			g.mode === "tape" ||
+			g.mode === "shape" ||
+			g.mode === "lasso" ||
+			g.mode === "move" ||
+			g.mode === "resize"
+		) {
 			if (g.rafId !== null) cancelAnimationFrame(g.rafId);
 			const ref = this.pageRefs[g.pageIndex];
 			if (ref) {
@@ -2824,6 +3302,27 @@ export class XNoteViewer {
 		}
 	}
 
+	private findTopmostTapeAt(items: Item[], x: number, y: number, reach: number): TapeItem | null {
+		for (let i = items.length - 1; i >= 0; i--) {
+			const it = items[i];
+			if (it && it.kind === "tape" && tapeDistance(it, x, y) <= reach) {
+				return it;
+			}
+		}
+		return null;
+	}
+
+	private toggleTapePeel(pageIndex: number, tape: TapeItem): void {
+		if (this.peeledTapes.has(tape)) {
+			this.peeledTapes.delete(tape);
+			this.announce("Tape covered");
+		} else {
+			this.peeledTapes.add(tape);
+			this.announce("Tape peeled");
+		}
+		void this.renderSinglePage(pageIndex);
+	}
+
 	private scheduleWetRender(g: ActiveStrokeGesture): void {
 		if (g.rafId !== null) return;
 		g.rafId = requestAnimationFrame(() => {
@@ -2838,6 +3337,49 @@ export class XNoteViewer {
 			ctx.clearRect(0, 0, page.width, page.height);
 			const liveStroke: StrokeItem = { ...g.strokeTemplate, samples: g.samples };
 			renderStroke(ctx, liveStroke, false, true);
+		});
+	}
+
+	private scheduleTapeRender(g: ActiveTapeGesture): void {
+		if (g.rafId !== null) return;
+		g.rafId = requestAnimationFrame(() => {
+			g.rafId = null;
+			const ref = this.pageRefs[g.pageIndex];
+			const page = this.doc?.manifest.pages[g.pageIndex];
+			if (!ref || !page || ref.wetCanvas.width === 0) return;
+			const ctx = ref.wetCanvas.getContext("2d");
+			if (!ctx) return;
+			const scale = this.effectiveScale();
+			ctx.setTransform(scale, 0, 0, scale, 0, 0);
+			ctx.clearRect(0, 0, page.width, page.height);
+			renderTape(ctx, createTapeItem(this.tools, [g.startX, g.startY], [g.curX, g.curY], g.path, g.shift), false);
+		});
+	}
+
+	private scheduleLassoRender(g: ActiveLassoGesture): void {
+		if (g.rafId !== null) return;
+		g.rafId = requestAnimationFrame(() => {
+			g.rafId = null;
+			const ref = this.pageRefs[g.pageIndex];
+			const page = this.doc?.manifest.pages[g.pageIndex];
+			if (!ref || !page || ref.wetCanvas.width === 0 || g.points.length < 2) return;
+			const ctx = ref.wetCanvas.getContext("2d");
+			if (!ctx) return;
+			const scale = this.effectiveScale();
+			ctx.setTransform(scale, 0, 0, scale, 0, 0);
+			ctx.clearRect(0, 0, page.width, page.height);
+			ctx.save();
+			ctx.beginPath();
+			ctx.moveTo(g.points[0][0], g.points[0][1]);
+			for (let i = 1; i < g.points.length; i++) ctx.lineTo(g.points[i][0], g.points[i][1]);
+			ctx.closePath();
+			ctx.fillStyle = "rgba(0, 127, 212, 0.12)";
+			ctx.fill();
+			ctx.strokeStyle = "rgba(0, 127, 212, 0.9)";
+			ctx.lineWidth = Math.max(1.2, 1.5 / Math.max(0.25, this.zoom));
+			ctx.setLineDash([TAPE_DASH_ON, TAPE_DASH_GAP]);
+			ctx.stroke();
+			ctx.restore();
 		});
 	}
 
@@ -2863,7 +3405,7 @@ export class XNoteViewer {
 			g.rafId = null;
 			const ref = this.pageRefs[g.pageIndex];
 			const page = this.doc?.manifest.pages[g.pageIndex];
-			if (!ref || !page) return;
+			if (!ref || !page || !this.doc) return;
 			if (ref.wetCanvas.width !== ref.canvas.width || ref.wetCanvas.height !== ref.canvas.height) {
 				ref.wetCanvas.width = ref.canvas.width;
 				ref.wetCanvas.height = ref.canvas.height;
@@ -2873,18 +3415,29 @@ export class XNoteViewer {
 			const scale = this.effectiveScale();
 			ctx.setTransform(scale, 0, 0, scale, 0, 0);
 			ctx.clearRect(0, 0, page.width, page.height);
-			for (const { item } of g.lastItems) {
+			const paperColor: Rgba = page.style?.page_color ?? this.doc.manifest.style?.page_color ?? [255, 255, 255, 255];
+			const pb = this.audioPlayer.getPlaybackState();
+			for (let k = 0; k < g.lastItems.length; k++) {
+				const { index, item } = g.lastItems[k];
 				if (item.kind === "stroke") {
 					renderStroke(ctx, item, true, false);
 				} else if (item.kind === "shape") {
 					renderShape(ctx, item);
+				} else if (item.kind === "tape") {
+					const orig = page.items[index];
+					const peeled = orig?.kind === "tape" ? this.peeledTapes.has(orig) : false;
+					renderTape(ctx, item, peeled);
+				} else if (item.kind === "audio") {
+					const orig = page.items[index];
+					const activePb = pb && pb.pageIndex === g.pageIndex && pb.item === orig ? pb : null;
+					renderAudio(ctx, item, paperColor, activePb);
 				}
 			}
 		});
 	}
 
 	private sweepEraseAt(g: ActiveEraseGesture, items: Item[], x: number, y: number): void {
-		const hits = findHitStrokeIndices(items, x, y, this.tools.eraserRadius, g.erased);
+		const hits = findHitErasableIndices(items, x, y, this.tools.eraserRadius, g.erased, this.peeledTapes);
 		if (hits.length === 0) return;
 		for (const idx of hits) g.erased.add(idx);
 		void this.renderSinglePage(g.pageIndex, g.erased);
@@ -2894,6 +3447,14 @@ export class XNoteViewer {
 		let changed = false;
 		const nextItems: Item[] = [];
 		for (const item of g.workingItems) {
+			if (item.kind === "tape" && !item.locked) {
+				if (tapeIntersectsCircle(item, x, y, this.tools.eraserRadius, this.peeledTapes.has(item))) {
+					changed = true;
+					continue;
+				}
+				nextItems.push(item);
+				continue;
+			}
 			if (item.kind !== "stroke") {
 				nextItems.push(item);
 				continue;
@@ -3004,6 +3565,16 @@ export class XNoteViewer {
 			else if (k === "e" || k === "5") this.setTool("eraser");
 			else if (k === "s" || k === "6") this.setTool("shape");
 			else if (k === "t" || k === "7") this.setTool("text");
+			else if (k === "k" || k === "8") this.setTool("tape");
+			else if (k === "l") {
+				if (this.tools.activeTool === "select") {
+					this.tools.selectMode = this.tools.selectMode === "lasso" ? "marquee" : "lasso";
+					this.syncStyleUi();
+				} else {
+					this.tools.selectMode = "lasso";
+					this.setTool("select");
+				}
+			} else if (k === "b") this.toggleBookmarksPopover();
 			else if (k === "f") this.toggleFlowPanel();
 		});
 
@@ -3022,6 +3593,165 @@ export class XNoteViewer {
 		});
 	}
 
+	// ── Bookmarks Manager ────────────────────────────────────────────────────
+
+	private toggleBookmarksPopover(): void {
+		const pop = this.bookmarksPopover as HTMLElement & {
+			showPopover?: () => void;
+			hidePopover?: () => void;
+		};
+		const isOpen = pop.matches?.(":popover-open") || pop.classList.contains(":popover-open");
+		if (isOpen) {
+			if (typeof pop.hidePopover === "function") pop.hidePopover();
+			else pop.classList.remove(":popover-open");
+			this.bookmarksTriggerBtn.setAttribute("aria-expanded", "false");
+		} else {
+			this.syncBookmarksUi();
+			if (typeof pop.showPopover === "function") {
+				try {
+					pop.showPopover();
+				} catch {
+					pop.classList.add(":popover-open");
+				}
+			} else {
+				pop.classList.add(":popover-open");
+			}
+			this.bookmarksTriggerBtn.setAttribute("aria-expanded", "true");
+			if (!CSS.supports("position-area", "block-end")) {
+				this.positionPopoverFallback(this.bookmarksTriggerBtn, this.bookmarksPopover);
+			}
+		}
+	}
+
+	private jumpToPage(pageIndex: number): void {
+		if (!this.doc) return;
+		const clamped = Math.min(Math.max(0, pageIndex), this.doc.manifest.pages.length - 1);
+		const ref = this.pageRefs[clamped];
+		if (!ref) return;
+		this.activePageIndex = clamped;
+		this.updatePageControls();
+		ref.wrap.scrollIntoView({ behavior: "smooth", block: "start" });
+		const pop = this.bookmarksPopover as HTMLElement & { hidePopover?: () => void };
+		if (typeof pop.hidePopover === "function") {
+			try {
+				pop.hidePopover();
+			} catch {
+				// ignore
+			}
+		} else {
+			pop.classList.remove(":popover-open");
+		}
+	}
+
+	private syncBookmarksUi(): void {
+		const list = this.doc ? getIndexedBookmarks(this.doc.manifest) : [];
+		this.bookmarksBadgeEl.textContent = String(list.length);
+		this.bookmarkListEl.replaceChildren();
+		if (list.length === 0) {
+			const empty = document.createElement("div");
+			empty.className = "xnote-bookmark-empty";
+			empty.textContent = "No bookmarks yet.";
+			this.bookmarkListEl.appendChild(empty);
+			return;
+		}
+		const sorted = [...list].sort((a, b) => a.page - b.page || a.arrayIndex - b.arrayIndex);
+		for (const bm of sorted) {
+			const row = document.createElement("div");
+			row.className = "xnote-bookmark-row";
+
+			const jumpBtn = document.createElement("button");
+			jumpBtn.type = "button";
+			jumpBtn.className = "xnote-btn xnote-mini-btn xnote-bookmark-jump";
+			jumpBtn.textContent = `Page ${bm.page + 1} — ${bm.label || "Bookmark"}`;
+			jumpBtn.title = jumpBtn.textContent;
+			jumpBtn.addEventListener("click", () => this.jumpToPage(bm.page));
+
+			const renameBtn = document.createElement("button");
+			renameBtn.type = "button";
+			renameBtn.className = "xnote-btn xnote-mini-btn";
+			renameBtn.textContent = "Rename";
+			renameBtn.setAttribute("aria-label", `Rename bookmark on page ${bm.page + 1}`);
+			renameBtn.addEventListener("click", () => {
+				const input = document.createElement("input");
+				input.type = "text";
+				input.className = "xnote-bookmark-input";
+				input.value = bm.label;
+				input.setAttribute("aria-label", "Edit bookmark label");
+				const saveBtn = document.createElement("button");
+				saveBtn.type = "button";
+				saveBtn.className = "xnote-btn xnote-mini-btn";
+				saveBtn.textContent = "Save";
+				const commit = () => this.renameBookmark(bm.arrayIndex, input.value.trim() || `Page ${bm.page + 1}`);
+				saveBtn.addEventListener("click", commit);
+				input.addEventListener("keydown", (e) => {
+					if (e.key === "Enter") {
+						e.preventDefault();
+						commit();
+					} else if (e.key === "Escape") {
+						e.preventDefault();
+						this.syncBookmarksUi();
+					}
+				});
+				row.replaceChildren(input, saveBtn);
+				input.focus();
+				input.select();
+			});
+
+			const delBtn = document.createElement("button");
+			delBtn.type = "button";
+			delBtn.className = "xnote-btn xnote-mini-btn";
+			delBtn.textContent = "×";
+			delBtn.title = "Delete bookmark";
+			delBtn.setAttribute("aria-label", `Delete bookmark on page ${bm.page + 1}`);
+			delBtn.addEventListener("click", () => this.deleteBookmark(bm.arrayIndex));
+
+			row.append(jumpBtn, renameBtn, delBtn);
+			this.bookmarkListEl.appendChild(row);
+		}
+	}
+
+	private addBookmarkForCurrentPage(): void {
+		if (!this.doc) return;
+		const label = this.bookmarkInput.value.trim() || `Page ${this.activePageIndex + 1}`;
+		const prevBookmarks = this.doc.manifest.bookmarks ? structuredClone(this.doc.manifest.bookmarks) : undefined;
+		const nextBookmarks = prevBookmarks ? [...structuredClone(prevBookmarks)] : [];
+		nextBookmarks.push({ page: this.activePageIndex, label });
+		const edit: XNoteEdit = { type: "setBookmarks", prevBookmarks, nextBookmarks, label: "Add bookmark" };
+		applyEdit(this.doc.manifest, edit);
+		this.bookmarkInput.value = "";
+		this.syncBookmarksUi();
+		this.options.onEdit(edit);
+		this.announce(`Added bookmark for page ${this.activePageIndex + 1}`);
+	}
+
+	private renameBookmark(arrayIndex: number, newLabel: string): void {
+		if (!this.doc || !Array.isArray(this.doc.manifest.bookmarks)) return;
+		const target = this.doc.manifest.bookmarks[arrayIndex];
+		if (!target || typeof target !== "object") return;
+		const prevBookmarks = structuredClone(this.doc.manifest.bookmarks);
+		const nextBookmarks = structuredClone(this.doc.manifest.bookmarks);
+		const item = nextBookmarks[arrayIndex] as { page: number; label?: string; [key: string]: unknown };
+		item.label = newLabel;
+		const edit: XNoteEdit = { type: "setBookmarks", prevBookmarks, nextBookmarks, label: "Rename bookmark" };
+		applyEdit(this.doc.manifest, edit);
+		this.syncBookmarksUi();
+		this.options.onEdit(edit);
+		this.announce("Bookmark renamed");
+	}
+
+	private deleteBookmark(arrayIndex: number): void {
+		if (!this.doc || !Array.isArray(this.doc.manifest.bookmarks)) return;
+		if (arrayIndex < 0 || arrayIndex >= this.doc.manifest.bookmarks.length) return;
+		const prevBookmarks = structuredClone(this.doc.manifest.bookmarks);
+		const nextBookmarks = structuredClone(this.doc.manifest.bookmarks);
+		nextBookmarks.splice(arrayIndex, 1);
+		const edit: XNoteEdit = { type: "setBookmarks", prevBookmarks, nextBookmarks, label: "Delete bookmark" };
+		applyEdit(this.doc.manifest, edit);
+		this.syncBookmarksUi();
+		this.options.onEdit(edit);
+		this.announce("Bookmark deleted");
+	}
+
 	// ── Page Actions & Paper Style ───────────────────────────────────────────
 
 	private duplicateCurrentPage(): void {
@@ -3035,6 +3765,7 @@ export class XNoteViewer {
 		const edit: XNoteEdit = { type: "addPage", pageIndex: insertAt, page: copy, prevBookmarks, nextBookmarks };
 		applyEdit(this.doc.manifest, edit);
 		this.activePageIndex = insertAt;
+		this.syncBookmarksUi();
 		void this.syncPageAdditionOrDeletion("add", insertAt);
 		this.options.onEdit(edit);
 		this.announce(`Duplicated page ${srcIdx + 1}`);
@@ -3052,6 +3783,7 @@ export class XNoteViewer {
 		const edit: XNoteEdit = { type: "reorderPage", fromIndex, toIndex, prevBookmarks, nextBookmarks };
 		applyEdit(this.doc.manifest, edit);
 		this.activePageIndex = toIndex;
+		this.syncBookmarksUi();
 		void this.syncPageReorder(fromIndex, toIndex);
 		this.options.onEdit(edit);
 		this.announce(`Moved page to position ${toIndex + 1}`);
@@ -3289,6 +4021,7 @@ export class XNoteViewer {
 		const edit: XNoteEdit = { type: "addPage", pageIndex: insertAt, page, prevBookmarks, nextBookmarks };
 		applyEdit(this.doc.manifest, edit);
 		this.activePageIndex = insertAt;
+		this.syncBookmarksUi();
 		void this.syncPageAdditionOrDeletion("add", insertAt);
 		this.options.onEdit(edit);
 		this.announce(`Page ${insertAt + 1} added`);
@@ -3304,6 +4037,7 @@ export class XNoteViewer {
 		const edit: XNoteEdit = { type: "deletePage", pageIndex: deleteAt, page, prevBookmarks, nextBookmarks };
 		applyEdit(this.doc.manifest, edit);
 		this.activePageIndex = Math.min(deleteAt, this.doc.manifest.pages.length - 1);
+		this.syncBookmarksUi();
 		void this.syncPageAdditionOrDeletion("delete", deleteAt);
 		this.options.onEdit(edit);
 		this.announce(`Page ${deleteAt + 1} deleted`);
@@ -3395,16 +4129,19 @@ export class XNoteViewer {
 			const isAdd = direction === "redo";
 			if (isAdd) this.activePageIndex = edit.pageIndex;
 			else this.activePageIndex = Math.min(edit.pageIndex, this.doc.manifest.pages.length - 1);
+			this.syncBookmarksUi();
 			await this.syncPageAdditionOrDeletion(isAdd ? "add" : "delete", edit.pageIndex);
 		} else if (edit.type === "deletePage") {
 			const isAdd = direction === "undo";
 			if (isAdd) this.activePageIndex = edit.pageIndex;
 			else this.activePageIndex = Math.min(edit.pageIndex, this.doc.manifest.pages.length - 1);
+			this.syncBookmarksUi();
 			await this.syncPageAdditionOrDeletion(isAdd ? "add" : "delete", edit.pageIndex);
 		} else if (edit.type === "reorderPage") {
 			const from = direction === "undo" ? edit.toIndex : edit.fromIndex;
 			const to = direction === "undo" ? edit.fromIndex : edit.toIndex;
 			this.activePageIndex = to;
+			this.syncBookmarksUi();
 			await this.syncPageReorder(from, to);
 		} else if (edit.type === "setPageStyle") {
 			this.syncPageStyleUi();
@@ -3423,6 +4160,8 @@ export class XNoteViewer {
 			const seq = ++this.loadSeq;
 			await this.layoutText(seq);
 			if (seq === this.loadSeq) await this.renderAll(seq, false);
+		} else if (edit.type === "setBookmarks") {
+			this.syncBookmarksUi();
 		}
 
 		this.announce(`${direction === "undo" ? "Undid" : "Redid"} action`);
@@ -3481,10 +4220,13 @@ export class XNoteViewer {
 		this.renderScale = Math.min(3, Math.max(1, renderScale || 1));
 		this.setHistoryState(canUndo, canRedo);
 		this.revokeAssets();
+		this.peeledTapes.clear();
+		this.audioPlayer.clearCache();
 		this.doc = null;
 		this.flowPages = null;
 		this.pageRefs = [];
 		this.updatePageControls();
+		this.syncBookmarksUi();
 
 		let parsed: XNoteDocument;
 		try {
@@ -3511,10 +4253,13 @@ export class XNoteViewer {
 		this.renderScale = Math.min(3, Math.max(1, renderScale || 1));
 		this.setHistoryState(false, false);
 		this.revokeAssets();
+		this.peeledTapes.clear();
+		this.audioPlayer.clearCache();
 		this.doc = null;
 		this.flowPages = null;
 		this.pageRefs = [];
 		this.updatePageControls();
+		this.syncBookmarksUi();
 
 		let parsed: XNoteDocument;
 		try {
@@ -3540,6 +4285,7 @@ export class XNoteViewer {
 		this.syncStyleUi();
 		this.syncFlowPanelFromDoc();
 		this.syncPageStyleUi();
+		this.syncBookmarksUi();
 
 		for (const [name, blob] of this.doc.assets) {
 			this.assetUrls.set(name, URL.createObjectURL(blob));
@@ -3656,6 +4402,18 @@ export class XNoteViewer {
 		ctx.restore();
 	}
 
+	handleAssetData(asset: string, bytes: Uint8Array | null, error?: string): void {
+		this.audioPlayer.provideAssetData(asset, bytes, error);
+	}
+
+	private renderStateForPage(pageIndex: number): PageRenderState {
+		const pb = this.audioPlayer.getPlaybackState();
+		return {
+			peeledTapes: this.peeledTapes,
+			audioPlayback: pb && pb.pageIndex === pageIndex ? pb : null,
+		};
+	}
+
 	private async renderPageWithItems(pageIndex: number, items: Item[]): Promise<void> {
 		if (!this.doc) return;
 		const page = this.doc.manifest.pages[pageIndex];
@@ -3677,6 +4435,8 @@ export class XNoteViewer {
 				this.pdf,
 				text,
 				this.math,
+				undefined,
+				this.renderStateForPage(pageIndex),
 			);
 			ref.mathLayer.replaceChildren();
 			for (const f of formulas) this.math.mount(ref.mathLayer, f);
@@ -3710,6 +4470,7 @@ export class XNoteViewer {
 				text,
 				this.math,
 				skipItems,
+				this.renderStateForPage(pageIndex),
 			);
 			ref.mathLayer.replaceChildren();
 			for (const f of formulas) this.math.mount(ref.mathLayer, f);
@@ -3755,6 +4516,8 @@ export class XNoteViewer {
 					this.pdf,
 					text,
 					this.math,
+					undefined,
+					this.renderStateForPage(i),
 				);
 				if (seq !== this.loadSeq) return;
 				for (const f of formulas) this.math.mount(ref.mathLayer, f);
@@ -3838,6 +4601,8 @@ export class XNoteViewer {
 	dispose(): void {
 		this.cancelActiveGesture();
 		if (this.activeTextEdit) this.cancelTextEdit();
+		this.audioPlayer.dispose();
+		this.peeledTapes.clear();
 		if (this.flowPreviewTimer !== null) {
 			clearTimeout(this.flowPreviewTimer);
 			this.flowPreviewTimer = null;

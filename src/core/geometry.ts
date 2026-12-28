@@ -1,6 +1,17 @@
 import { roundStrokeSamples } from "./edits.ts";
 import { strokeIntersectsCircle } from "./hitTest.ts";
-import type { Item, Rgba, ShapeItem, TextItem } from "./manifestTypes.ts";
+import type { Item, Point, Rgba, ShapeItem, TapeItem, TextItem } from "./manifestTypes.ts";
+import {
+	AUDIO_MIN_ASPECT,
+	AUDIO_MIN_HEIGHT,
+	TAPE_DEFAULT_WIDTH,
+	TAPE_MAX_WIDTH,
+	TAPE_MIN_WIDTH,
+	tapeAxes,
+	tapeBounds,
+	tapeCoverColor,
+	tapeIntersectsCircle,
+} from "./tapeAudio.ts";
 
 // Pure zero-DOM geometry helpers for selection bounds, hit-testing, moving, scaling, and recoloring items.
 
@@ -103,10 +114,13 @@ export function itemBounds(item: Item): Bounds | null {
 			const [x, y, w, h] = item.rect;
 			return rotatedRectBounds(x, y, w, h, item.angle ?? 0);
 		}
-		case "table": {
+		case "table":
+		case "audio": {
 			const [x, y, w, h] = item.rect;
 			return { x, y, w, h };
 		}
+		case "tape":
+			return tapeBounds(item);
 		case "text": {
 			const w = Math.max(item.width || 24, 24);
 			const h = typeof item.height === "number" && item.height > 0 ? item.height : estimateTextBoxHeight(item);
@@ -196,17 +210,26 @@ function hitShape(item: ShapeItem, px: number, py: number, tolerance: number): b
 	}
 }
 
-export function pointInItem(item: Item, px: number, py: number, tolerance = 6): boolean {
+export function pointInItem(
+	item: Item,
+	px: number,
+	py: number,
+	tolerance = 6,
+	peeledTapes?: ReadonlySet<TapeItem>,
+): boolean {
 	if (!item || item.locked) return false;
 	switch (item.kind) {
 		case "stroke":
 			return strokeIntersectsCircle(item, px, py, tolerance);
 		case "shape":
 			return hitShape(item, px, py, tolerance);
+		case "tape":
+			return tapeIntersectsCircle(item, px, py, tolerance, peeledTapes?.has(item) ?? false);
 		case "image":
 		case "table":
 		case "fill":
-		case "text": {
+		case "text":
+		case "audio": {
 			const b = itemBounds(item);
 			return b ? pointInBounds(px, py, b, tolerance) : false;
 		}
@@ -215,10 +238,16 @@ export function pointInItem(item: Item, px: number, py: number, tolerance = 6): 
 	}
 }
 
-export function findTopmostItemAt(items: Item[], px: number, py: number, tolerance = 6): number {
+export function findTopmostItemAt(
+	items: Item[],
+	px: number,
+	py: number,
+	tolerance = 6,
+	peeledTapes?: ReadonlySet<TapeItem>,
+): number {
 	for (let i = items.length - 1; i >= 0; i--) {
 		const item = items[i];
-		if (item && pointInItem(item, px, py, tolerance)) return i;
+		if (item && pointInItem(item, px, py, tolerance, peeledTapes)) return i;
 	}
 	return -1;
 }
@@ -283,6 +312,157 @@ export function itemIntersectsRect(item: Item, rect: Bounds): boolean {
 	return false;
 }
 
+export function pointInPolygon(px: number, py: number, polygon: Point[]): boolean {
+	if (polygon.length < 3) return false;
+	let inside = false;
+	for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+		const xi = polygon[i][0];
+		const yi = polygon[i][1];
+		const xj = polygon[j][0];
+		const yj = polygon[j][1];
+		const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-18) + xi;
+		if (intersect) inside = !inside;
+	}
+	return inside;
+}
+
+function segmentsIntersect(
+	ax: number,
+	ay: number,
+	bx: number,
+	by: number,
+	cx: number,
+	cy: number,
+	dx: number,
+	dy: number,
+): boolean {
+	const orient = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+		(qx - px) * (ry - py) - (qy - py) * (rx - px);
+	const onSeg = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+		qx <= Math.max(px, rx) + 1e-9 &&
+		qx >= Math.min(px, rx) - 1e-9 &&
+		qy <= Math.max(py, ry) + 1e-9 &&
+		qy >= Math.min(py, ry) - 1e-9;
+
+	const o1 = orient(ax, ay, bx, by, cx, cy);
+	const o2 = orient(ax, ay, bx, by, dx, dy);
+	const o3 = orient(cx, cy, dx, dy, ax, ay);
+	const o4 = orient(cx, cy, dx, dy, bx, by);
+
+	if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) {
+		return true;
+	}
+	if (Math.abs(o1) <= 1e-9 && onSeg(ax, ay, cx, cy, bx, by)) return true;
+	if (Math.abs(o2) <= 1e-9 && onSeg(ax, ay, dx, dy, bx, by)) return true;
+	if (Math.abs(o3) <= 1e-9 && onSeg(cx, cy, ax, ay, dx, dy)) return true;
+	if (Math.abs(o4) <= 1e-9 && onSeg(cx, cy, bx, by, dx, dy)) return true;
+	return false;
+}
+
+function segmentIntersectsPolygonEdge(ax: number, ay: number, bx: number, by: number, polygon: Point[]): boolean {
+	for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+		if (segmentsIntersect(ax, ay, bx, by, polygon[j][0], polygon[j][1], polygon[i][0], polygon[i][1])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function itemIntersectsPolygon(item: Item, polygon: Point[]): boolean {
+	if (!item || item.locked || polygon.length < 3) return false;
+	const b = itemBounds(item);
+	if (!b) return false;
+
+	let minX = Infinity;
+	let minY = Infinity;
+	let maxX = -Infinity;
+	let maxY = -Infinity;
+	for (const p of polygon) {
+		if (p[0] < minX) minX = p[0];
+		if (p[1] < minY) minY = p[1];
+		if (p[0] > maxX) maxX = p[0];
+		if (p[1] > maxY) maxY = p[1];
+	}
+	if (!rectsOverlap(b, { x: minX, y: minY, w: maxX - minX, h: maxY - minY })) return false;
+
+	if (item.kind === "stroke") {
+		const samples = item.samples;
+		if (!samples || samples.length === 0) return false;
+		for (const s of samples) {
+			if (pointInPolygon(s[0] ?? 0, s[1] ?? 0, polygon)) return true;
+		}
+		for (let i = 1; i < samples.length; i++) {
+			if (
+				segmentIntersectsPolygonEdge(
+					samples[i - 1][0] ?? 0,
+					samples[i - 1][1] ?? 0,
+					samples[i][0] ?? 0,
+					samples[i][1] ?? 0,
+					polygon,
+				)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	if (item.kind === "tape") {
+		for (const p of item.points) {
+			if (pointInPolygon(p[0], p[1], polygon)) return true;
+		}
+		for (const v of polygon) {
+			if (tapeIntersectsCircle(item, v[0], v[1], 0, false)) return true;
+		}
+		const half = Math.max(0, (item.width || TAPE_DEFAULT_WIDTH) / 2);
+		for (let i = 1; i < item.points.length; i++) {
+			if (
+				segmentIntersectsPolygonEdge(
+					item.points[i - 1][0],
+					item.points[i - 1][1],
+					item.points[i][0],
+					item.points[i][1],
+					polygon,
+				)
+			) {
+				return true;
+			}
+		}
+		// Fallback for thick tape whose body crosses a polygon edge
+		const corners: Point[] = [
+			[b.x, b.y],
+			[b.x + b.w, b.y],
+			[b.x + b.w, b.y + b.h],
+			[b.x, b.y + b.h],
+		];
+		for (const c of corners) {
+			if (pointInPolygon(c[0], c[1], polygon)) return true;
+		}
+		return half > 0 && pointInBounds(polygon[0][0], polygon[0][1], b);
+	}
+
+	// Box / shape / image / table / text / fill / audio items
+	const corners: Point[] = [
+		[b.x, b.y],
+		[b.x + b.w, b.y],
+		[b.x + b.w, b.y + b.h],
+		[b.x, b.y + b.h],
+	];
+	if (pointInPolygon(b.x + b.w / 2, b.y + b.h / 2, polygon)) return true;
+	for (const c of corners) {
+		if (pointInPolygon(c[0], c[1], polygon)) return true;
+	}
+	for (const v of polygon) {
+		if (pointInBounds(v[0], v[1], b)) return true;
+	}
+	for (let i = 0; i < 4; i++) {
+		const a = corners[i];
+		const c = corners[(i + 1) % 4];
+		if (segmentIntersectsPolygonEdge(a[0], a[1], c[0], c[1], polygon)) return true;
+	}
+	return false;
+}
+
 export function translateItem(item: Item, dx: number, dy: number): Item {
 	const copy = structuredClone(item);
 	switch (copy.kind) {
@@ -313,9 +493,14 @@ export function translateItem(item: Item, dx: number, dy: number): Item {
 			}
 			break;
 		}
+		case "tape": {
+			copy.points = copy.points.map((p) => [round2(p[0] + dx), round2(p[1] + dy)]);
+			break;
+		}
 		case "image":
 		case "table":
-		case "fill": {
+		case "fill":
+		case "audio": {
 			copy.rect = [round2(copy.rect[0] + dx), round2(copy.rect[1] + dy), copy.rect[2], copy.rect[3]];
 			break;
 		}
@@ -374,6 +559,33 @@ export function scaleItem(item: Item, from: Bounds, to: Bounds): Item {
 			}
 			break;
 		}
+		case "tape": {
+			const origPts = copy.points;
+			copy.points = origPts.map((p) => [round2(mapX(p[0])), round2(mapY(p[1]))]);
+			const curW = copy.width || TAPE_DEFAULT_WIDTH;
+			if (copy.mode === "freehand" || origPts.length < 2) {
+				copy.width = round2(Math.max(TAPE_MIN_WIDTH, Math.min(TAPE_MAX_WIDTH, curW * strokeScale)));
+			} else {
+				const { ux, uy } = tapeAxes(origPts[0], origPts[origPts.length - 1]);
+				const along = Math.hypot(sx * ux, sy * uy);
+				const across = along < 1e-12 ? strokeScale : (sx * sy) / along;
+				const nextW = curW * across;
+				copy.width =
+					copy.mode === "rectangle"
+						? round2(Math.max(TAPE_MIN_WIDTH, nextW))
+						: round2(Math.max(TAPE_MIN_WIDTH, Math.min(TAPE_MAX_WIDTH, nextW)));
+			}
+			break;
+		}
+		case "audio": {
+			const [rx, ry, rw, rh] = copy.rect;
+			const nextH = Math.max(AUDIO_MIN_HEIGHT, rh * sy);
+			const nextW = Math.max(nextH * AUDIO_MIN_ASPECT, rw * sx);
+			const nx = mapX(rx);
+			const ny = mapY(ry);
+			copy.rect = [round2(nx), round2(ny), round2(nextW), round2(nextH)];
+			break;
+		}
 		case "image":
 		case "table":
 		case "fill": {
@@ -398,7 +610,7 @@ export function scaleItem(item: Item, from: Bounds, to: Bounds): Item {
 }
 
 export function recolorItem(item: Item, rgba: Rgba): Item | null {
-	if (!item || item.locked || item.kind === "image") return null;
+	if (!item || item.locked || item.kind === "image" || item.kind === "audio") return null;
 	const copy = structuredClone(item);
 	const c: Rgba = [...rgba];
 	switch (copy.kind) {
@@ -416,6 +628,9 @@ export function recolorItem(item: Item, rgba: Rgba): Item | null {
 			return copy;
 		case "fill":
 			copy.fill_rgba = c;
+			return copy;
+		case "tape":
+			copy.rgba = tapeCoverColor(c);
 			return copy;
 		default:
 			return null;

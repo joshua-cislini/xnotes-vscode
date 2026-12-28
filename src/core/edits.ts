@@ -38,7 +38,8 @@ export type XNoteEdit =
 			nextStyle?: PageStyle;
 			label?: string;
 	  }
-	| { type: "setFlowXml"; prevFlowXml: string | null; nextFlowXml: string | null; label?: string };
+	| { type: "setFlowXml"; prevFlowXml: string | null; nextFlowXml: string | null; label?: string }
+	| { type: "setBookmarks"; prevBookmarks?: unknown[]; nextBookmarks?: unknown[]; label?: string };
 
 function cloneValue<T>(v: T): T {
 	return structuredClone(v);
@@ -143,6 +144,13 @@ export function applyEdit(manifest: Manifest, edit: XNoteEdit): void {
 		case "setFlowXml":
 			// Applied to archive.flowXml on the host and doc.flow in the webview.
 			break;
+		case "setBookmarks":
+			if (edit.nextBookmarks === undefined) {
+				delete manifest.bookmarks;
+			} else {
+				manifest.bookmarks = cloneValue(edit.nextBookmarks);
+			}
+			break;
 	}
 }
 
@@ -230,6 +238,13 @@ export function revertEdit(manifest: Manifest, edit: XNoteEdit): void {
 		case "setFlowXml":
 			// Reverted on archive.flowXml on the host and doc.flow in the webview.
 			break;
+		case "setBookmarks":
+			if (edit.prevBookmarks === undefined) {
+				delete manifest.bookmarks;
+			} else {
+				manifest.bookmarks = cloneValue(edit.prevBookmarks);
+			}
+			break;
 	}
 }
 
@@ -312,6 +327,23 @@ export function roundStrokeSamples(samples: number[][], withTime = false): numbe
 	});
 }
 
+export function getIndexedBookmarks(manifest: Manifest): Array<{ arrayIndex: number; page: number; label: string }> {
+	const list = manifest.bookmarks;
+	if (!Array.isArray(list)) return [];
+	const out: Array<{ arrayIndex: number; page: number; label: string }> = [];
+	for (let i = 0; i < list.length; i++) {
+		const b = list[i];
+		if (isBookmarkObject(b)) {
+			out.push({
+				arrayIndex: i,
+				page: b.page,
+				label: typeof b.label === "string" ? b.label : "",
+			});
+		}
+	}
+	return out;
+}
+
 export function editLabel(edit: XNoteEdit): string {
 	switch (edit.type) {
 		case "addStroke":
@@ -334,5 +366,7 @@ export function editLabel(edit: XNoteEdit): string {
 			return edit.label ?? "Change page style";
 		case "setFlowXml":
 			return edit.label ?? "Edit flowing text";
+		case "setBookmarks":
+			return edit.label ?? "Update bookmarks";
 	}
 }

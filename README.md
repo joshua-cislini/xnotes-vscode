@@ -28,6 +28,13 @@ The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, an
 - **Editing (Milestone 3)**:
   - **Flowing Rich Text (`flow.xml`)**: docked Markdown side panel with live debounced page preview, snippet bar, font/size/margin/color defaults, lossless ODF + `xnotes:*` XML serialization (headings, lists, checkboxes, code blocks, pipe tables, quotes/callouts, links, inline & display LaTeX)
   - **Page & Paper Management**: duplicate pages, reorder pages up/down (with bookmark index shifting), and per-page or document-wide paper color, pattern (`none`/`lines`/`grid`/`dots`), spacing, and ruling color/opacity editor
+- **Editing (Milestone 4)**:
+  - **Study Tape**: draw `Straight`, `Box`, and `Freehand` tape in `Solid`, `Stripes`, `Dots`, or `Grid` patterns; tap/click in Hand mode (or double-click in Select mode) to peel back to a dashed outline or re-cover (view-only, never saved); erases whole matching `xnotes-android`
+  - **Embedded Audio Playback**: faithful audio pill rendering with waveform peaks and click-to-play/seek via a lazy-loading bottom transport bar (play/pause, scrub, `1×`–`2×` speed)
+  - **Speed Pen**: fifth pen tip capturing sample timestamps and `speed_scale` with adjustable speed sensitivity
+  - **Lasso Selection**: freehand polygon selection mode inside Select tool alongside Marquee Box
+  - **Bookmarks Manager**: popover to jump to, add, inline-rename, and delete bookmarks with Undo/Redo
+  - **New Blank Note command**: `xnotes: New Blank Note` (`xnotes.newNote`) creating valid writer-67 `.xnote` notebooks in A4, A5, Letter, Legal, Slide 16:9, or Slide 4:3
 - Pressure-, speed-, direction-, and taper-shaped strokes (`pen`, `dashed`, `calligraphy`, `speed`, `taper`, `highlighter`, neon) and Insert-space cuts
 - Shapes (lines, arrows, rectangles, ellipses, triangles, polygons, polylines, curves, functions, splines, coordinate axes, number lines)
 - Embedded images (with rotation, flip, orientation, and cropped parts) and filled vector regions
@@ -41,13 +48,16 @@ The core `.xnote` archive parser, stroke engine, rich-text flow model/layout, an
 
 | Action | Shortcut / Gesture |
 | --- | --- |
-| Hand / Pan tool | `V` or `1`, or hold `Space` while drawing |
+| Hand / Pan tool | `V` or `1`, or hold `Space` while drawing (tap audio pill to play/seek, tap tape to peel/cover) |
 | Select / Transform tool | `A` or `2` (`Shift` multi-select / aspect lock, Arrows nudge, `Ctrl/Cmd+D` duplicate, `Delete` remove) |
-| Pen tool | `P` or `3` |
+| Lasso selection mode | `L` (toggles Lasso / Marquee inside Select) |
+| Pen tool | `P` or `3` (`Ball`, `Callig.`, `Taper`, `Dash`, `Speed`) |
 | Highlighter tool | `H` or `4` |
-| Eraser tool (whole / area) | `E` or `5` (or stylus tail eraser) |
+| Eraser tool (whole / area) | `E` or `5` (or stylus tail eraser; takes tape whole) |
 | Shape tool | `S` or `6` (hold `Shift` to snap angle / square) |
 | Text / LaTeX tool | `T` or `7` (double-click text box to edit, `Ctrl/Cmd+Enter` commit, `Esc` cancel) |
+| Study Tape tool | `K` or `8` (tap existing tape to peel/cover) |
+| Bookmarks popover | `B` |
 | Flowing Text panel | `F` (`Ctrl/Cmd+Enter` to apply draft) |
 | Paste image | `Ctrl`/`Cmd` + `V` (or toolbar Insert Image button) |
 | Undo / Redo | `Ctrl`/`Cmd` + `Z` / `Ctrl`/`Cmd` + `Shift` + `Z` (or `Y`) |

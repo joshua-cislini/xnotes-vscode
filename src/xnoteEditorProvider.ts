@@ -22,7 +22,7 @@ function isAssetReferenced(manifest: Manifest, assetName: string): boolean {
 	for (const page of manifest.pages) {
 		if (!Array.isArray(page.items)) continue;
 		for (const item of page.items) {
-			if (item && item.kind === "image" && typeof item.asset === "string") {
+			if (item && (item.kind === "image" || item.kind === "audio") && typeof item.asset === "string") {
 				if (item.asset.replace(/\\/g, "/") === norm) return true;
 			}
 		}
@@ -186,6 +186,7 @@ type WebviewMessage =
 	| { type: "edit"; edit: XNoteEdit }
 	| { type: "undo" }
 	| { type: "redo" }
+	| { type: "requestAsset"; asset: string }
 	| { type: "notify"; level?: "warning" | "error"; message?: string };
 
 function isNonNegativeInt(v: unknown): v is number {
@@ -222,6 +223,11 @@ function isValidEdit(v: unknown): v is XNoteEdit {
 			return (
 				(e.prevFlowXml === null || typeof e.prevFlowXml === "string") &&
 				(e.nextFlowXml === null || typeof e.nextFlowXml === "string")
+			);
+		case "setBookmarks":
+			return (
+				(e.prevBookmarks === undefined || Array.isArray(e.prevBookmarks)) &&
+				(e.nextBookmarks === undefined || Array.isArray(e.nextBookmarks))
 			);
 		default:
 			return false;
@@ -410,6 +416,20 @@ export class XNoteEditorProvider implements vscode.CustomEditorProvider<XNoteCus
 					case "redo":
 						void vscode.commands.executeCommand("redo");
 						break;
+					case "requestAsset": {
+						if (typeof msg.asset !== "string" || msg.asset.length === 0) break;
+						const norm = msg.asset.replace(/\\/g, "/");
+						const bytes = document.archive.entries.get(msg.asset) ?? document.archive.entries.get(norm);
+						if (!disposed) {
+							void webview.postMessage({
+								type: "assetData",
+								asset: msg.asset,
+								base64: bytes ? Buffer.from(bytes).toString("base64") : null,
+								...(bytes ? {} : { error: `Asset not found: ${msg.asset}` }),
+							});
+						}
+						break;
+					}
 					case "notify":
 						if (typeof msg.message === "string" && msg.message.length > 0) {
 							if (msg.level === "error") {
@@ -495,6 +515,7 @@ export class XNoteEditorProvider implements vscode.CustomEditorProvider<XNoteCus
 		const csp = [
 			"default-src 'none'",
 			`img-src ${cspSource} blob: data:`,
+			`media-src ${cspSource} blob: data:`,
 			`font-src ${cspSource} data: blob:`,
 			`style-src ${cspSource} 'unsafe-inline'`,
 			`script-src 'nonce-${nonce}'`,

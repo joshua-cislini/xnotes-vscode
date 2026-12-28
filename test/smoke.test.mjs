@@ -265,11 +265,21 @@ try {
 			extensionUri: { fsPath: root, path: root.replace(/\\/g, "/") },
 			subscriptions: [],
 		};
+		const registeredCommands = new Map();
+		const mockVscodeCommands = {
+			executeCommand: async () => {},
+			registerCommand: (id, cb) => {
+				registeredCommands.set(id, cb);
+				return { dispose() {} };
+			},
+		};
+		mockVscodeBase.commands = mockVscodeCommands;
 		ext.activate(context);
 		assert.equal(registered.length, 1, "Expected 1 custom editor registration");
 		assert.equal(registered[0].viewType, "xnotes.viewer", "Expected viewType xnotes.viewer");
 		assert.equal(registered[0].options.webviewOptions.retainContextWhenHidden, true);
-		assert.equal(context.subscriptions.length, 1, "Registration disposable should be added to context.subscriptions");
+		assert.ok(registeredCommands.has("xnotes.newNote"), "Expected xnotes.newNote command registration");
+		assert.equal(context.subscriptions.length, 2, "Custom editor and command disposables should be added to context.subscriptions");
 	} finally {
 		Module._load = origLoad;
 	}
@@ -569,6 +579,7 @@ try {
 			executeCommand: async (cmd) => {
 				executedCommands.push(cmd);
 			},
+			registerCommand: () => ({ dispose() {} }),
 		},
 	};
 
@@ -1237,6 +1248,322 @@ try {
 		onDisp?.();
 	} finally {
 		Module._load = origLoad4;
+	}
+	console.log("   OK");
+
+	// 19. Test tapeAudio.ts (tape geometry, peeling hit test, audio helpers)
+	console.log("19. Testing tapeAudio.ts...");
+	const {
+		buildTapeFromDrag,
+		tapeBounds,
+		tapeDistance,
+		tapeIntersectsCircle,
+		tapePrintColor,
+		formatAudioTime,
+		decodeBase64Peaks,
+		audioPeakAt,
+		audioHitRegion,
+	} = await bundleAndImport("src/core/tapeAudio.ts", "tapeAudio.mjs");
+	// Straight 5° snap
+	const snappedStraight = buildTapeFromDrag("straight", [0, 0], [100, 5], [], 36, false);
+	assert.equal(snappedStraight.points[1][1], 0, "straight tape within 5° should snap horizontal");
+	assert.equal(snappedStraight.width, 36);
+	// Rectangle mode stores horizontal axis + width = height
+	const rectTapeDrag = buildTapeFromDrag("rectangle", [10, 20], [110, 70], [], 36, false);
+	assert.deepEqual(rectTapeDrag.points, [[10, 45], [110, 45]]);
+	assert.equal(rectTapeDrag.width, 50);
+	// Freehand RDP simplification
+	const linePts = Array.from({ length: 20 }, (_, i) => [i * 10, 0]);
+	const simplified = buildTapeFromDrag("freehand", [0, 0], [190, 0], linePts, 24, false);
+	assert.equal(simplified.points.length, 2, "collinear freehand points should simplify to endpoints");
+	// Bounds, distance, covered vs peeled intersection
+	const testTape = { kind: "tape", mode: "rectangle", points: [[0, 50], [100, 50]], width: 40, rgba: [255, 200, 80, 120] };
+	const tb = tapeBounds(testTape);
+	assert.deepEqual(tb, { x: 0, y: 30, w: 100, h: 40 });
+	assert.equal(tapeDistance(testTape, 50, 50), 0);
+	assert.ok(tapeIntersectsCircle(testTape, 50, 50, 4, false), "covered tape hit in center");
+	assert.ok(!tapeIntersectsCircle(testTape, 50, 50, 4, true), "peeled tape NOT hit in center");
+	assert.ok(tapeIntersectsCircle(testTape, 50, 30, 4, true), "peeled tape hit on dashed edge");
+	// Print color contrast
+	const lightPrint = tapePrintColor([240, 240, 240, 128]);
+	assert.equal(lightPrint[3], 255);
+	assert.ok(lightPrint[0] < 200, "light tape print color should be darkened");
+	const darkPrint = tapePrintColor([20, 20, 20, 128]);
+	assert.ok(darkPrint[0] > 60, "dark tape print color should be lightened");
+	// Audio formatting, peaks, hit regions
+	assert.equal(formatAudioTime(0), "00:00");
+	assert.equal(formatAudioTime(192_000), "03:12");
+	assert.equal(formatAudioTime(3_792_000), "1:03:12");
+	const peaks = decodeBase64Peaks(Buffer.from([10, 200, 50, 150]).toString("base64"));
+	assert.deepEqual(Array.from(peaks), [10, 200, 50, 150]);
+	assert.equal(audioPeakAt(peaks, 0, 2), 200);
+	assert.equal(audioPeakAt(peaks, 1, 2), 150);
+	const audioPill = { kind: "audio", asset: "assets/audio-000.m4a", rect: [100, 100, 240, 60], duration_ms: 10000 };
+	assert.deepEqual(audioHitRegion(audioPill, 130, 130), { region: "disc" });
+	const waveHit = audioHitRegion(audioPill, 200, 130);
+	assert.ok(waveHit && waveHit.region === "wave" && waveHit.seekMs > 0 && waveHit.seekMs < 10000);
+	assert.equal(audioHitRegion(audioPill, 10, 10), null);
+	console.log("   OK");
+
+	// 20. Test tools.ts (speed pen & tape factory)
+	console.log("20. Testing tools.ts (speed pen & tape)...");
+	const {
+		createDefaultToolState: createToolStateM4,
+		createStrokeItem: createStrokeItemM4,
+		createTapeItem,
+	} = await bundleAndImport("src/core/tools.ts", "tools-m4.mjs");
+	const speedState = createToolStateM4();
+	speedState.activeTool = "pen";
+	speedState.penTip = "speed";
+	const speedStroke = createStrokeItemM4(speedState, [[1.234, 2.567, 0.5, 0], [10.89, 12.11, 0.8, 42.6]], {
+		zoom: 1.5,
+		speedScale: 1.5,
+		isStylus: true,
+		roundSamples: true,
+	});
+	assert.equal(speedStroke.tool, "speed");
+	assert.equal(speedStroke.speed_scale, 1.5);
+	assert.equal(speedStroke.config.speed_strength, 0.8);
+	assert.equal(speedStroke.config.speed_smoothing, 0.25);
+	assert.equal(speedStroke.config.speed_top, 0.6);
+	assert.equal(speedStroke.samples[1].length, 4, "speed pen must preserve timestamp");
+	assert.equal(speedStroke.samples[1][3], 43);
+
+	speedState.tapeMode = "straight";
+	speedState.tapePattern = "solid";
+	speedState.tapeColor = [200, 100, 50, 100];
+	const solidTape = createTapeItem(speedState, [0, 0], [80, 0], []);
+	assert.equal(solidTape.pattern, undefined, "solid tape should omit pattern");
+	assert.equal(solidTape.rgba[3], 255, "tape alpha must be forced opaque");
+	speedState.tapePattern = "stripes";
+	const stripedTape = createTapeItem(speedState, [0, 0], [80, 0], []);
+	assert.equal(stripedTape.pattern, "stripes");
+	console.log("   OK");
+
+	// 21. Test geometry.ts & hitTest.ts (lasso polygon, tape/audio transform, findHitErasableIndices)
+	console.log("21. Testing geometry.ts & hitTest.ts (Milestone 4)...");
+	const {
+		pointInPolygon,
+		itemIntersectsPolygon,
+		translateItem: translateItemM4,
+		scaleItem: scaleItemM4,
+		recolorItem: recolorItemM4,
+	} = await bundleAndImport("src/core/geometry.ts", "geometry-m4.mjs");
+	const { findHitErasableIndices } = await bundleAndImport("src/core/hitTest.ts", "hitTest-m4.mjs");
+	const tri = [[0, 0], [100, 0], [50, 100]];
+	assert.equal(pointInPolygon(50, 30, tri), true);
+	assert.equal(pointInPolygon(10, 90, tri), false);
+	const innerStroke = {
+		kind: "stroke",
+		tool: "pen",
+		config: { base_width: 2, pressure_enabled: false, pressure_min_factor: 1, direction_strength: 0 },
+		samples: [[40, 20, 1], [60, 20, 1]],
+	};
+	const lockedStroke = { ...innerStroke, locked: true };
+	assert.equal(itemIntersectsPolygon(innerStroke, tri), true);
+	assert.equal(itemIntersectsPolygon(lockedStroke, tri), false);
+	assert.equal(itemIntersectsPolygon({ ...audioPill, rect: [40, 20, 20, 10] }, tri), true);
+	assert.equal(itemIntersectsPolygon(testTape, tri), true);
+	// Translate/scale/recolor tape & audio
+	const movedTape = translateItemM4(testTape, 10, -5);
+	assert.deepEqual(movedTape.points, [[10, 45], [110, 45]]);
+	assert.deepEqual(recolorItemM4(testTape, [10, 20, 30, 50]).rgba, [10, 20, 30, 255]);
+	assert.equal(recolorItemM4(audioPill, [10, 20, 30, 255]), null);
+	const tinyAudio = scaleItemM4(audioPill, { x: 100, y: 100, w: 240, h: 60 }, { x: 100, y: 100, w: 10, h: 8 });
+	assert.equal(tinyAudio.rect[3], 16, "audio height must clamp to AUDIO_MIN_HEIGHT (16)");
+	assert.ok(tinyAudio.rect[2] >= 16 * 2.4 - 0.01, "audio width must clamp to height * AUDIO_MIN_ASPECT");
+	// findHitErasableIndices matches EraseRule.kt
+	const erasableList = [
+		innerStroke,
+		testTape,
+		audioPill,
+		{ kind: "image", asset: "assets/image-000.png", rect: [0, 0, 100, 100], src_w: 10, src_h: 10, angle: 0 },
+		{ kind: "text", pos: [0, 0], width: 100, text: "hi", rgba: [0, 0, 0, 255], point_size: 12 },
+		lockedStroke,
+	];
+	assert.deepEqual(findHitErasableIndices(erasableList, 50, 50, 5), [1], "covered tape hit whole; audio/image/text ignored");
+	assert.deepEqual(findHitErasableIndices(erasableList, 50, 50, 5, undefined, new Set([testTape])), [], "peeled tape interior ignored");
+	assert.deepEqual(findHitErasableIndices(erasableList, 50, 30, 5, undefined, new Set([testTape])), [1], "peeled tape edge erased");
+	console.log("   OK");
+
+	// 22. Test edits.ts (setBookmarks) & noteFactory.ts
+	console.log("22. Testing edits.ts (setBookmarks) & noteFactory.ts...");
+	const { getIndexedBookmarks } = await bundleAndImport("src/core/edits.ts", "edits-m4.mjs");
+	const { createBlankXNoteArchive, pageSizePixels } = await bundleAndImport("src/core/noteFactory.ts", "noteFactory.mjs");
+	const bmDoc = { format: "xnote", version: 1, pages: [{ width: 100, height: 100, pdf_page: null, items: [] }] };
+	const bmEdit = {
+		type: "setBookmarks",
+		prevBookmarks: undefined,
+		nextBookmarks: [{ page: 0, label: "Start" }],
+		label: "Add bookmark",
+	};
+	applyEdit(bmDoc, bmEdit);
+	assert.deepEqual(getIndexedBookmarks(bmDoc), [{ arrayIndex: 0, page: 0, label: "Start" }]);
+	revertEdit(bmDoc, bmEdit);
+	assert.equal(bmDoc.bookmarks, undefined);
+	assert.deepEqual(getIndexedBookmarks(bmDoc), []);
+
+	const a4Px = pageSizePixels("a4", "portrait", 150);
+	assert.equal(a4Px.width, 1240);
+	assert.equal(a4Px.height, 1754);
+	const slideArchive = createBlankXNoteArchive({ size: "slide_16_9", orientation: "landscape", pattern: "grid", pageColor: [26, 27, 33, 255] });
+	assert.equal(slideArchive.manifest.writer, 67);
+	const slideRT = readXNoteArchive(writeXNoteArchive(slideArchive));
+	assert.equal(slideRT.manifest.format, "xnote");
+	assert.equal(slideRT.manifest.writer, 67);
+	assert.equal(slideRT.manifest.style.pattern, "grid");
+	assert.ok(slideRT.manifest.pages[0].width > slideRT.manifest.pages[0].height);
+	console.log("   OK");
+
+	// 23. Test XNoteEditorProvider Milestone 4 lifecycle (requestAsset, CSP media-src, setBookmarks)
+	console.log("23. Testing XNoteEditorProvider Milestone 4 lifecycle...");
+	fsStore.set(noteUri.toString(), origZip);
+	let providerM4 = null;
+	const m4Vscode = {
+		...lifecycleVscode,
+		window: {
+			...lifecycleVscode.window,
+			registerCustomEditorProvider(_vt, provider) {
+				providerM4 = provider;
+				return { dispose() {} };
+			},
+		},
+	};
+	const origLoad5 = Module._load;
+	Module._load = function (request, parent, isMain) {
+		if (request === "vscode") return m4Vscode;
+		return origLoad5.call(this, request, parent, isMain);
+	};
+	try {
+		const extPath = path.join(root, "dist/extension.js");
+		const require = Module.createRequire(import.meta.url);
+		delete require.cache[require.resolve(extPath)];
+		const ext = require(extPath);
+		ext.activate({
+			extensionUri: { fsPath: root, path: root.replace(/\\/g, "/") },
+			subscriptions: [],
+		});
+		const events = [];
+		providerM4.onDidChangeCustomDocument((ev) => events.push(ev));
+		const doc4 = await providerM4.openCustomDocument(noteUri, { backupId: undefined }, { isCancellationRequested: false });
+		let onMsg = null;
+		let onDisp = null;
+		const msgs = [];
+		const wv = {
+			cspSource: "vscode-resource:",
+			options: {},
+			html: "",
+			asWebviewUri: (u) => u,
+			postMessage: async (m) => {
+				msgs.push(m);
+				return true;
+			},
+			onDidReceiveMessage: (cb) => {
+				onMsg = cb;
+				return { dispose() {} };
+			},
+		};
+		providerM4.resolveCustomEditor(doc4, {
+			webview: wv,
+			onDidDispose: (cb) => {
+				onDisp = cb;
+			},
+		});
+		assert.ok(wv.html.includes("media-src"), "Webview CSP must include media-src for embedded audio");
+		onMsg({ type: "ready" });
+		await new Promise((r) => setTimeout(r, 20));
+		const loadMsg = msgs.find((m) => m.type === "load");
+		assert.ok(loadMsg && !("assets/audio-000.m4a" in loadMsg.assets), "Initial load must not include audio bytes");
+		onMsg({ type: "requestAsset", asset: "assets/audio-000.m4a" });
+		await new Promise((r) => setTimeout(r, 20));
+		const assetMsg = msgs.find((m) => m.type === "assetData" && m.asset === "assets/audio-000.m4a");
+		assert.ok(assetMsg, "Expected assetData response");
+		assert.deepEqual(Buffer.from(assetMsg.base64, "base64"), Buffer.from(audioBytes));
+
+		onMsg({
+			type: "edit",
+			edit: {
+				type: "setBookmarks",
+				prevBookmarks: doc4.archive.manifest.bookmarks,
+				nextBookmarks: [{ page: 0, label: "Updated BM" }],
+			},
+		});
+		assert.equal(events.length, 1);
+		events[0].undo();
+		assert.equal(doc4.archive.manifest.bookmarks[0].label, "Intro");
+		events[0].redo();
+		assert.equal(doc4.archive.manifest.bookmarks[0].label, "Updated BM");
+		await providerM4.saveCustomDocument(doc4, { isCancellationRequested: false });
+		const saved4 = readXNoteArchive(fsStore.get(noteUri.toString()));
+		assert.equal(saved4.manifest.bookmarks[0].label, "Updated BM");
+		onDisp?.();
+	} finally {
+		Module._load = origLoad5;
+	}
+	console.log("   OK");
+
+	// 24. Test xnotes.newNote command
+	console.log("24. Testing xnotes.newNote command...");
+	let newNoteHandler = null;
+	const createdFiles = new Map();
+	const openedWith = [];
+	let pickStep = 0;
+	const newNoteUri = { fsPath: "/tmp/created.xnote", path: "/tmp/created.xnote", scheme: "file", toString: () => "file:///tmp/created.xnote" };
+	const cmdVscode = {
+		...lifecycleVscode,
+		workspace: {
+			...lifecycleVscode.workspace,
+			workspaceFolders: [],
+			fs: {
+				...lifecycleVscode.workspace.fs,
+				writeFile: async (uri, bytes) => {
+					createdFiles.set(uri.toString(), bytes);
+				},
+			},
+		},
+		window: {
+			...lifecycleVscode.window,
+			registerCustomEditorProvider: () => ({ dispose() {} }),
+			showQuickPick: async (items) => {
+				pickStep++;
+				return pickStep === 1 ? items[0] : items[2]; // A4 Portrait + Grid
+			},
+			showSaveDialog: async () => newNoteUri,
+		},
+		commands: {
+			executeCommand: async (...args) => {
+				openedWith.push(args);
+			},
+			registerCommand: (id, cb) => {
+				if (id === "xnotes.newNote") newNoteHandler = cb;
+				return { dispose() {} };
+			},
+		},
+	};
+	const origLoad6 = Module._load;
+	Module._load = function (request, parent, isMain) {
+		if (request === "vscode") return cmdVscode;
+		return origLoad6.call(this, request, parent, isMain);
+	};
+	try {
+		const extPath = path.join(root, "dist/extension.js");
+		const require = Module.createRequire(import.meta.url);
+		delete require.cache[require.resolve(extPath)];
+		const ext = require(extPath);
+		ext.activate({
+			extensionUri: { fsPath: root, path: root.replace(/\\/g, "/") },
+			subscriptions: [],
+		});
+		assert.equal(typeof newNoteHandler, "function", "xnotes.newNote must be registered");
+		await newNoteHandler();
+		assert.ok(createdFiles.has(newNoteUri.toString()), "newNote must write target .xnote file");
+		const createdArch = readXNoteArchive(createdFiles.get(newNoteUri.toString()));
+		assert.equal(createdArch.manifest.writer, 67);
+		assert.equal(createdArch.manifest.style.pattern, "grid");
+		assert.equal(openedWith[0][0], "vscode.openWith");
+		assert.equal(openedWith[0][2], "xnotes.viewer");
+	} finally {
+		Module._load = origLoad6;
 	}
 	console.log("   OK");
 

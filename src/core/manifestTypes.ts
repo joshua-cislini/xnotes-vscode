@@ -147,7 +147,43 @@ export interface FillItem {
 	[key: string]: unknown;
 }
 
-export type Item = StrokeItem | ShapeItem | ImageItem | TableItem | TextItem | FillItem;
+export type TapeMode = "straight" | "rectangle" | "freehand";
+export type TapePattern = "solid" | "stripes" | "dots" | "grid";
+
+// Study tape laid over the page to cover content; peeling state is view-only and never saved.
+export interface TapeItem {
+	kind: "tape";
+	mode: TapeMode;
+	points: Point[]; // 2 points for straight/rectangle axis; polyline for freehand
+	width: number;
+	rgba: Rgba;
+	pattern?: TapePattern;
+	id?: number;
+	locked?: boolean;
+	group?: number;
+	link?: string;
+	rec?: number;
+	rec_ms?: number;
+	[key: string]: unknown;
+}
+
+// Embedded audio recording pill pointing to an asset inside assets/.
+export interface AudioItem {
+	kind: "audio";
+	asset: string;
+	rect: [number, number, number, number]; // x, y, w, h
+	rid?: number;
+	name?: string;
+	duration_ms?: number;
+	peaks?: string; // base64-encoded waveform peak bytes
+	id?: number;
+	locked?: boolean;
+	group?: number;
+	link?: string;
+	[key: string]: unknown;
+}
+
+export type Item = StrokeItem | ShapeItem | ImageItem | TableItem | TextItem | FillItem | TapeItem | AudioItem;
 
 // Blank room Insert space opened: a band `size` px tall from `at` px down, or wide from `at` px across when sideways.
 export interface Room {
